@@ -74,21 +74,16 @@ async def run_evaluation_gate(
 
     print(f"Loaded {len(golden_cases)} multilingual benchmark test cases.")
 
-    # 2. Resolve LLM Provider
-    llm_provider: BaseLLMProvider
-    if mode == "mock":
-        llm_provider = MockLLMProvider(mode="normal")
-    else:
-        # Optional real LLM execution if configured
-        if provider_name == "gemini":
-            from app.providers.gemini import GeminiProvider
-            llm_provider = GeminiProvider()
-        elif provider_name == "groq":
-            from app.providers.groq import GroqProvider
-            llm_provider = GroqProvider()
-        else:
-            print(f"❌ Unknown provider '{provider_name}' requested for real evaluation.")
-            return 2
+    # 2. Resolve LLM Provider via factory (fails clearly on missing credentials in live mode)
+    try:
+        llm_provider = get_llm_provider(
+            provider_name=provider_name,
+            model_name=model_name,
+            mode="MOCK" if mode == "mock" else "LIVE",
+        )
+    except Exception as exc:
+        print(f"❌ CRITICAL ERROR: Failed to initialize {mode.upper()} provider '{provider_name}': {exc}")
+        return 2
 
     evaluator = LLMJudgeEvaluator(llm_provider=llm_provider)
     passed_count = 0

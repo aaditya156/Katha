@@ -120,6 +120,23 @@ class HumanLabeledSample(BaseModel):
     human_notes: str = ""
 
 
+class HumanAnnotationSubmitRequest(BaseModel):
+    """Request payload for submitting a genuine human-expert script annotation."""
+
+    model_config = ConfigDict(strict=True)
+
+    sample_id: str = Field(..., min_length=1)
+    test_case_id: str = ""
+    title: str = Field(..., min_length=1)
+    target_language: str = Field(..., min_length=1)
+    genre: str = Field(..., min_length=1)
+    reference_script: str = Field(..., min_length=10)
+    evaluator_id: str = Field(..., min_length=1)
+    dimension_scores: dict[str, float] = Field(...)
+    dimension_rationales: dict[str, str] = Field(default_factory=dict)
+    human_notes: str = ""
+
+
 class CalibrationReport(BaseModel):
     """Statistical calibration report assessing LLM judge alignment with human ground truth."""
 

@@ -760,6 +760,7 @@ async def test_terminal_succeeded_job_protected_from_redis_event_failure(
     settings = get_settings()
 
     with patch.object(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:"), \
+         patch.object(test_engine, "dispose", new_callable=AsyncMock), \
          patch("app.workers.generation_tasks.create_async_engine", return_value=test_engine), \
          patch("app.workers.generation_tasks.async_sessionmaker", return_value=TestAsyncSessionLocal), \
          patch("app.workers.generation_tasks.event_hub.initialize", new_callable=AsyncMock), \
@@ -799,6 +800,7 @@ async def test_abandoned_job_recovery_when_lease_expires(
     settings = get_settings()
 
     with patch.object(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:"), \
+         patch.object(test_engine, "dispose", new_callable=AsyncMock), \
          patch("app.services.job_service.create_async_engine", return_value=test_engine), \
          patch("app.services.job_service.async_sessionmaker", return_value=TestAsyncSessionLocal), \
          patch("app.services.job_service.dispatch_generation_task", return_value="redispatched-task-id"):

@@ -25,21 +25,22 @@ logger = logging.getLogger(__name__)
 ACTIVE_STATUSES = frozenset({"QUEUED", "RUNNING", "RETRYING"})
 
 
-async def get_or_create_generation_job(
+async def _get_or_create_job(
     db: AsyncSession,
     episode_id: str,
     user_id: str,
+    job_type: str,
     metadata: dict[str, Any] | None = None,
 ) -> tuple[BackgroundJob, bool]:
     """
-    Get existing active generation job or create a new one in a concurrency-safe manner.
+    Get existing active job for episode+job_type or create a new one in a concurrency-safe manner.
     Returns (job, is_new).
     """
     existing = await db.scalar(
         select(BackgroundJob).where(
             and_(
                 BackgroundJob.episode_id == episode_id,
-                BackgroundJob.job_type == "generation",
+                BackgroundJob.job_type == job_type,
                 BackgroundJob.status.in_(ACTIVE_STATUSES),
             )
         )
@@ -47,8 +48,8 @@ async def get_or_create_generation_job(
 
     if existing:
         if existing.user_id != user_id:
-            raise AuthorizationFailedException("Active generation job belongs to another user.")
-        logger.info(f"Reusing active job {existing.id} for episode {episode_id}")
+            raise AuthorizationFailedException(f"Active {job_type} job belongs to another user.")
+        logger.info(f"Reusing active {job_type} job {existing.id} for episode {episode_id}")
         return existing, False
 
     now = datetime.now(timezone.utc)
@@ -56,7 +57,7 @@ async def get_or_create_generation_job(
         id=str(uuid.uuid4()),
         user_id=user_id,
         episode_id=episode_id,
-        job_type="generation",
+        job_type=job_type,
         status="QUEUED",
         progress=0,
         current_stage="queued",
@@ -72,26 +73,45 @@ async def get_or_create_generation_job(
     try:
         await db.commit()
         await db.refresh(job)
-        logger.info(f"Created BackgroundJob {job.id} for episode {episode_id}")
+        logger.info(f"Created {job_type} BackgroundJob {job.id} for episode {episode_id}")
         return job, True
     except IntegrityError:
-        # Concurrent request created an active job first
         await db.rollback()
         concurrent_job = await db.scalar(
             select(BackgroundJob).where(
                 and_(
                     BackgroundJob.episode_id == episode_id,
-                    BackgroundJob.job_type == "generation",
+                    BackgroundJob.job_type == job_type,
                     BackgroundJob.status.in_(ACTIVE_STATUSES),
                 )
             )
         )
         if concurrent_job:
             if concurrent_job.user_id != user_id:
-                raise AuthorizationFailedException("Active generation job belongs to another user.")
-            logger.info(f"Resolved race: reusing concurrent active job {concurrent_job.id}")
+                raise AuthorizationFailedException(f"Active {job_type} job belongs to another user.")
+            logger.info(f"Resolved race: reusing concurrent active {job_type} job {concurrent_job.id}")
             return concurrent_job, False
         raise
+
+
+async def get_or_create_generation_job(
+    db: AsyncSession,
+    episode_id: str,
+    user_id: str,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[BackgroundJob, bool]:
+    """Get existing active generation job or create a new one."""
+    return await _get_or_create_job(db, episode_id, user_id, "generation", metadata)
+
+
+async def get_or_create_audio_job(
+    db: AsyncSession,
+    episode_id: str,
+    user_id: str,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[BackgroundJob, bool]:
+    """Get existing active audio synthesis job or create a new one."""
+    return await _get_or_create_job(db, episode_id, user_id, "audio", metadata)
 
 
 def dispatch_generation_task(job_id: str) -> str:
@@ -99,6 +119,14 @@ def dispatch_generation_task(job_id: str) -> str:
     from app.workers.generation_tasks import run_generation
     result = run_generation.apply_async(args=[job_id], queue="generation")
     logger.info(f"Dispatched Celery task {result.id} for job {job_id}")
+    return result.id
+
+
+def dispatch_audio_task(job_id: str) -> str:
+    """Dispatch job to Celery audio queue. Returns the Celery task ID."""
+    from app.workers.audio_tasks import process_audio
+    result = process_audio.apply_async(args=[job_id], queue="audio")
+    logger.info(f"Dispatched Celery audio task {result.id} for job {job_id}")
     return result.id
 
 
@@ -138,7 +166,11 @@ async def redispatch_pending_jobs() -> int:
 
             for job in pending:
                 try:
-                    task_id = dispatch_generation_task(job.id)
+                    task_id = (
+                        dispatch_audio_task(job.id)
+                        if job.job_type == "audio"
+                        else dispatch_generation_task(job.id)
+                    )
                     job.celery_task_id = task_id
                     job.dispatch_pending = 0
                     job.updated_at = datetime.now(timezone.utc)

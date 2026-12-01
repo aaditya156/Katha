@@ -1,4 +1,6 @@
+import json
 import math
+from pathlib import Path
 from typing import Any
 from app.schemas.evaluation import HumanEvaluationRecord, HumanLabeledSample
 
@@ -406,14 +408,69 @@ def compute_mae(x: list[float], y: list[float]) -> float:
     return round(sum(abs(a - b) for a, b in zip(x, y)) / len(x), 4)
 
 
+HUMAN_ANNOTATIONS_PATH = Path(__file__).parent / "human_annotations.json"
+
+
 def load_synthetic_calibration_fixtures() -> list[HumanLabeledSample]:
     """Load deterministic synthetic fixtures for CI / unit test validation."""
     return [HumanLabeledSample.model_validate(_normalize_sample_scores(item)) for item in SYNTHETIC_CALIBRATION_FIXTURES]
 
 
-def load_human_ground_truth_dataset() -> list[HumanLabeledSample]:
-    """Load empirical human ground truth dataset (empty until expert annotations are collected)."""
-    return [HumanLabeledSample.model_validate(_normalize_sample_scores(item)) for item in HUMAN_GROUND_TRUTH_DATASET]
+def load_human_ground_truth_dataset(annotations_path: Path | None = None) -> list[HumanLabeledSample]:
+    """Load empirical human ground truth dataset (from in-memory list and persisted JSON store)."""
+    samples = [HumanLabeledSample.model_validate(_normalize_sample_scores(item)) for item in HUMAN_GROUND_TRUTH_DATASET]
+    path = annotations_path or HUMAN_ANNOTATIONS_PATH
+    if path.exists():
+        raw_items = json.loads(path.read_text(encoding="utf-8"))
+        for item in raw_items:
+            parsed = HumanLabeledSample.model_validate(_normalize_sample_scores(item))
+            if not parsed.is_synthetic and parsed.annotation_status == "COMPLETED":
+                samples.append(parsed)
+    return samples
+
+
+def save_human_annotation(
+    sample: HumanLabeledSample,
+    annotations_path: Path | None = None,
+) -> HumanLabeledSample:
+    """Persist a verified human-annotated calibration sample without fabricating synthetic data."""
+    if sample.is_synthetic or sample.annotation_status != "COMPLETED" or sample.human_evaluation is None:
+        raise ValueError("Only completed non-synthetic human annotations can be saved to ground truth.")
+
+    path = annotations_path or HUMAN_ANNOTATIONS_PATH
+    existing: list[dict[str, Any]] = []
+    if path.exists():
+        existing = json.loads(path.read_text(encoding="utf-8"))
+
+    # Upsert by sample_id
+    filtered = [item for item in existing if item.get("sample_id") != sample.sample_id]
+    filtered.append(sample.model_dump())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(filtered, indent=2), encoding="utf-8")
+    return sample
+
+
+def get_pending_annotation_queue(annotations_path: Path | None = None) -> list[dict[str, Any]]:
+    """Return golden dataset test cases that do not yet have completed human annotations."""
+    from app.eval.golden_dataset import load_golden_dataset
+
+    completed_ids = {s.sample_id for s in load_human_ground_truth_dataset(annotations_path)}
+    completed_test_case_ids = {
+        s.test_case_id for s in load_human_ground_truth_dataset(annotations_path) if s.test_case_id
+    }
+    pending: list[dict[str, Any]] = []
+    for case in load_golden_dataset():
+        if case.id not in completed_ids and case.id not in completed_test_case_ids:
+            pending.append({
+                "sample_id": case.id,
+                "test_case_id": case.id,
+                "title": case.title,
+                "target_language": case.target_language,
+                "genre": case.genre,
+                "premise": case.premise,
+                "annotation_status": "PENDING_HUMAN_ANNOTATION",
+            })
+    return pending
 
 
 def load_calibration_dataset() -> list[HumanLabeledSample]:

@@ -1,8 +1,10 @@
 import asyncio
 import logging
+import time
 from typing import Any, TypeVar
 from pydantic import BaseModel
 from app.core.exceptions import LLMProviderError, SchemaValidationError
+from app.core.telemetry import telemetry_tracer
 from app.providers.base import BaseLLMProvider
 
 logger = logging.getLogger(__name__)
@@ -49,10 +51,28 @@ async def generate_structured_with_guardrail(
                 f"[{node_name}] Invoking structured generation for schema '{schema.__name__}' "
                 f"(Attempt {attempt}/{total_attempts})"
             )
+            call_start = time.perf_counter()
             result = await llm.generate_structured(
                 prompt=current_prompt,
                 schema=schema,
                 system_prompt=system_prompt,
+            )
+            call_latency_ms = round((time.perf_counter() - call_start) * 1000.0, 2)
+            usage = llm.get_last_usage()
+            telemetry_tracer.record_generation(
+                name=f"{node_name}.{schema.__name__}",
+                model_name=usage.model if usage and usage.model else "unknown",
+                prompt_tokens=usage.prompt_tokens if usage else 0,
+                completion_tokens=usage.completion_tokens if usage else 0,
+                latency_ms=call_latency_ms,
+                status="SUCCESS",
+                metadata={
+                    "node": node_name,
+                    "schema": schema.__name__,
+                    "attempt": attempt,
+                    "provider": usage.provider if usage else "unknown",
+                    "usage_type": usage.usage_type if usage else "ESTIMATED",
+                },
             )
             if attempt > 1:
                 logger.info(

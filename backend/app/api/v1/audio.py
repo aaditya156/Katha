@@ -16,6 +16,12 @@ from app.providers.tts.elevenlabs import ElevenLabsTTSProvider
 from app.providers.tts.mock import MockTTSProvider
 from app.providers.tts.sarvam import SarvamTTSProvider
 from app.services.audio_orchestrator import audio_orchestrator
+from app.services.job_service import (
+    build_job_response,
+    dispatch_audio_task,
+    get_or_create_audio_job,
+    update_celery_task_id,
+)
 
 router = APIRouter(prefix="/episodes", tags=["Audio"])
 settings = get_settings()
@@ -44,10 +50,10 @@ class UpdateLineRequest(BaseModel):
 async def generate_episode_audio(
     episode_id: str,
     current_user: Annotated[User, Depends(get_current_active_user)],
-    tts: Annotated[BaseTTSProvider, Depends(get_tts_provider)],
     db: Annotated[AsyncSession, Depends(get_db)],
+    provider: str | None = None,
 ) -> dict[str, Any]:
-    """Synthesize all episode dialogue lines in parallel and assemble master audio track."""
+    """Dispatch parallel TTS synthesis and master audio assembly to Celery audio queue (HTTP 202)."""
     episode = await db.scalar(select(Episode).where(Episode.id == episode_id))
     if not episode:
         raise EntityNotFoundException("Episode", episode_id)
@@ -56,25 +62,50 @@ async def generate_episode_audio(
     if not series or (series.user_id != current_user.id and not current_user.is_superuser):
         raise AuthorizationFailedException("You do not have permission to generate audio for this episode.")
 
-    master_path = await audio_orchestrator.synthesize_episode_audio(episode_id, tts)
+    if not episode.script:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Episode does not have a generated script yet.",
+        )
 
-    return {
-        "status": "COMPLETED",
-        "episode_id": episode_id,
-        "audio_url": f"/api/v1/episodes/{episode_id}/audio",
-        "file_path": str(master_path),
-    }
+    metadata = {"provider": (provider or settings.TTS_DEFAULT_PROVIDER).lower()}
+    job, is_new = await get_or_create_audio_job(
+        db=db,
+        episode_id=episode_id,
+        user_id=current_user.id,
+        metadata=metadata,
+    )
+
+    if is_new:
+        try:
+            celery_task_id = dispatch_audio_task(job.id)
+            await update_celery_task_id(db, job.id, celery_task_id)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning(
+                f"Celery audio dispatch failed for job {job.id}: {exc}. "
+                "Job persisted with dispatch_pending=1 for recovery."
+            )
+
+    response = build_job_response(job)
+    response["message"] = "Audio synthesis job created." if is_new else "Audio synthesis job already in progress."
+    return response
 
 
 @router.get("/{episode_id}/audio")
 async def get_episode_audio_file(
     episode_id: str,
+    current_user: Annotated[User, Depends(get_current_active_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> FileResponse:
     """Stream or serve the master assembled audio track for an episode."""
     episode = await db.scalar(select(Episode).where(Episode.id == episode_id))
     if not episode:
         raise EntityNotFoundException("Episode", episode_id)
+
+    series = await db.scalar(select(Series).where(Series.id == episode.series_id))
+    if not series or (series.user_id != current_user.id and not current_user.is_superuser):
+        raise AuthorizationFailedException("You do not have permission to access audio for this episode.")
 
     master_path = Path("audio_cache") / "episodes" / episode_id / "master.wav"
     if not master_path.exists():

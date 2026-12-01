@@ -10,7 +10,7 @@ from app.core.database import async_session_factory
 from app.core.exceptions import KathaException
 from app.models.story_bible import StoryBibleEntry
 from app.providers.embedding.base import BaseEmbeddingProvider
-from app.providers.embedding.mock import MockEmbeddingProvider
+from app.providers.factory import get_embedding_provider
 from app.schemas.story_bible import (
     StoryBibleEntryResponse,
     StoryBibleExtraction,
@@ -102,8 +102,18 @@ class StoryBibleService:
         embedding_provider: BaseEmbeddingProvider | None = None,
         session_factory: Any = None,
     ) -> None:
-        self.embedding_provider = embedding_provider or MockEmbeddingProvider()
+        self._embedding_provider = embedding_provider
         self.session_factory = session_factory
+
+    @property
+    def embedding_provider(self) -> BaseEmbeddingProvider:
+        if self._embedding_provider is None:
+            self._embedding_provider = get_embedding_provider()
+        return self._embedding_provider
+
+    @embedding_provider.setter
+    def embedding_provider(self, provider: BaseEmbeddingProvider) -> None:
+        self._embedding_provider = provider
 
     def get_session(self) -> AsyncSession:
         if self.session_factory is not None:
@@ -453,9 +463,6 @@ class StoryBibleService:
         finally:
             if should_close:
                 await db.close()
-
-
-story_bible_service = StoryBibleService()
 
 
 story_bible_service = StoryBibleService()

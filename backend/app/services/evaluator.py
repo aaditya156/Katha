@@ -11,6 +11,8 @@ from app.eval.calibration_dataset import (
     compute_spearman_rho,
     compute_weighted_cohens_kappa,
     load_calibration_dataset,
+    load_human_ground_truth_dataset,
+    load_synthetic_calibration_fixtures,
 )
 from app.providers.base import BaseLLMProvider
 from app.providers.mock import MockLLMProvider
@@ -120,9 +122,14 @@ class LLMJudgeEvaluator:
 
             latency_ms = (time.perf_counter() - start_time) * 1000.0
 
-            # Approximate token counts
-            prompt_tokens = int(len(prompt.split()) * 1.35)
-            completion_tokens = 550
+            # Use actual provider token usage when available; fall back to estimation only if absent
+            last_usage = self.llm.get_last_usage()
+            if last_usage and (last_usage.prompt_tokens > 0 or last_usage.completion_tokens > 0):
+                prompt_tokens = last_usage.prompt_tokens
+                completion_tokens = last_usage.completion_tokens
+            else:
+                prompt_tokens = int(len(prompt.split()) * 1.35)
+                completion_tokens = 550
             cost_usd, cost_status = estimate_token_cost_with_status(model_name, prompt_tokens, completion_tokens)
 
             span.finish(
@@ -185,9 +192,15 @@ class LLMJudgeEvaluator:
         self,
         samples: list[HumanLabeledSample] | None = None,
         model_name: str = "gemini-1.5-pro",
+        use_synthetic: bool = False,
     ) -> CalibrationReport:
-        """Run statistical calibration of LLM judge against ground-truth human expert ratings or test fixtures."""
-        dataset = samples if samples is not None else load_calibration_dataset()
+        """Run statistical calibration of LLM judge against ground-truth human expert ratings or explicit synthetic fixtures."""
+        if samples is not None:
+            dataset = samples
+        elif use_synthetic:
+            dataset = load_synthetic_calibration_fixtures()
+        else:
+            dataset = load_human_ground_truth_dataset()
 
         dimensions = [
             "narrative_coherence",

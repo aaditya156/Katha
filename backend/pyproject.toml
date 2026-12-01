@@ -21,6 +21,7 @@ dependencies = [
     "langgraph>=0.2.0",
     "langchain-core>=0.3.0",
     "redis>=5.0.0",
+    "langfuse>=5.0.0",
 ]
 
 [project.optional-dependencies]

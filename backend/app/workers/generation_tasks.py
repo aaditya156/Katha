@@ -26,6 +26,7 @@ from app.workers.celery_app import celery_app
 from app.core.config import get_settings
 from app.core.events import event_hub
 from app.core.sanitizer import sanitize_error_message
+from app.core.telemetry import telemetry_tracer
 from app.models.job import BackgroundJob
 from app.models.episode import Episode
 from app.models.series import Series
@@ -257,46 +258,78 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
 
         config = {"configurable": {"thread_id": job_id}}
 
-        # 5. Execute LangGraph with worker-owned checkpointer & real progress updates
-        async with get_worker_checkpointer() as checkpointer:
-            graph = create_katha_graph(llm=llm, checkpointer=checkpointer)
+        # 5. Execute LangGraph with worker-owned checkpointer, Langfuse tracing & real progress updates
+        root_span = telemetry_tracer.start_trace(
+            name="katha_episode_pipeline",
+            trace_id=job_id,
+            metadata={
+                "job_id": job_id,
+                "episode_id": episode_id,
+                "provider": provider_id,
+                "model": model_name or "default",
+            },
+        )
+        try:
+            with telemetry_tracer.trace_context(job_id):
+                async with get_worker_checkpointer() as checkpointer:
+                    graph = create_katha_graph(llm=llm, checkpointer=checkpointer)
 
-            # Check if this thread has an existing checkpoint (resumption path)
-            existing_checkpoint = await checkpointer.aget_tuple(config)
-            start_input = None if (existing_checkpoint and existing_checkpoint.checkpoint) else initial_state
+                    # Check if this thread has an existing checkpoint (resumption path)
+                    existing_checkpoint = await checkpointer.aget_tuple(config)
+                    start_input = None if (existing_checkpoint and existing_checkpoint.checkpoint) else initial_state
 
-            # Stream updates node by node to measure true progress
-            async for update_chunk in graph.astream(start_input, config=config, stream_mode="updates"):
-                for node_name in update_chunk.keys():
-                    if node_name in NODE_PROGRESS_MAP:
-                        stage, prog = NODE_PROGRESS_MAP[node_name]
-                        now_hb = datetime.now(timezone.utc)
-                        async with session_factory() as db:
-                            hb_res = await db.execute(
-                                update(BackgroundJob)
-                                .where(
-                                    and_(
-                                        BackgroundJob.id == job_id,
-                                        BackgroundJob.worker_token == active_token,
-                                    )
-                                )
-                                .values(
-                                    current_stage=stage,
-                                    progress=prog,
-                                    last_heartbeat_at=now_hb,
-                                    updated_at=now_hb,
-                                )
+                    # Stream updates node by node to measure true progress
+                    async for update_chunk in graph.astream(start_input, config=config, stream_mode="updates"):
+                        for node_name in update_chunk.keys():
+                            node_span = telemetry_tracer.start_span(
+                                name=f"node.{node_name}",
+                                span_id=f"{job_id}:{node_name}",
+                                trace_id=job_id,
+                                as_type="agent",
+                                metadata={"episode_id": episode_id, "node": node_name},
                             )
-                            await db.commit()
-                            if hb_res.rowcount == 0:
-                                logger.warning(
-                                    f"Fencing violation: Worker token {active_token} lost lease for job {job_id}. Aborting."
-                                )
-                                return {"status": "ABORTED_STALE_WORKER", "job_id": job_id}
+                            node_span.finish(status="SUCCESS")
+                            if node_name in NODE_PROGRESS_MAP:
+                                stage, prog = NODE_PROGRESS_MAP[node_name]
+                                now_hb = datetime.now(timezone.utc)
+                                async with session_factory() as db:
+                                    hb_res = await db.execute(
+                                        update(BackgroundJob)
+                                        .where(
+                                            and_(
+                                                BackgroundJob.id == job_id,
+                                                BackgroundJob.worker_token == active_token,
+                                            )
+                                        )
+                                        .values(
+                                            current_stage=stage,
+                                            progress=prog,
+                                            last_heartbeat_at=now_hb,
+                                            updated_at=now_hb,
+                                        )
+                                    )
+                                    await db.commit()
+                                    if hb_res.rowcount == 0:
+                                        logger.warning(
+                                            f"Fencing violation: Worker token {active_token} lost lease for job {job_id}. Aborting."
+                                        )
+                                        root_span.finish(status="ERROR", error_message="Fencing violation: lost worker lease")
+                                        return {"status": "ABORTED_STALE_WORKER", "job_id": job_id}
 
-            # Retrieve final state from durable checkpoint
-            final_snapshot = await graph.aget_state(config)
-            final_state = final_snapshot.values
+                    # Retrieve final state from durable checkpoint
+                    final_snapshot = await graph.aget_state(config)
+                    final_state = final_snapshot.values
+
+            agg_usage = llm.get_aggregated_usage()
+            root_span.finish(
+                status="SUCCESS" if final_state.get("status") == "COMPLETED" else "ERROR",
+                prompt_tokens=agg_usage.prompt_tokens,
+                completion_tokens=agg_usage.completion_tokens,
+                model_name=agg_usage.model or model_name or provider_id,
+            )
+        except Exception as graph_exc:
+            root_span.finish(status="ERROR", error_message=str(graph_exc))
+            raise
 
         # 6. Check workflow outcome and persist
         is_completed = final_state.get("status") == "COMPLETED"
@@ -391,6 +424,7 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
         )
 
     finally:
+        telemetry_tracer.flush()
         await event_hub.close()
         if engine is not None:
             await engine.dispose()

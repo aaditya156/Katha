@@ -1,13 +1,61 @@
+import asyncio
 import hashlib
+import io
 import logging
-import os
 from pathlib import Path
+import shutil
+import subprocess
+import wave
 from app.providers.tts.base import BaseTTSProvider, TTSProviderError
 
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = Path("audio_cache")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def normalize_audio_to_wav(audio_bytes: bytes, target_sample_rate: int = 24000) -> bytes:
+    """Normalize provider audio output (WAV or MP3) into 24kHz mono 16-bit PCM WAV."""
+    if len(audio_bytes) < 100:
+        raise ValueError("Audio payload is smaller than 100 bytes minimum.")
+
+    is_wav = audio_bytes[:4] == b"RIFF" and b"WAVE" in audio_bytes[:16]
+    if is_wav:
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as w:
+                if (
+                    w.getnchannels() == 1
+                    and w.getsampwidth() == 2
+                    and w.getframerate() == target_sample_rate
+                    and w.getnframes() > 0
+                ):
+                    return audio_bytes
+        except wave.Error:
+            pass
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    if not ffmpeg_path:
+        raise ValueError(
+            "Audio payload requires transcoding/resampling to 24kHz mono WAV, but 'ffmpeg' is not installed."
+        )
+
+    input_format = "wav" if is_wav else "mp3"
+    cmd = [
+        ffmpeg_path,
+        "-y",
+        "-f", input_format,
+        "-i", "pipe:0",
+        "-ac", "1",
+        "-ar", str(target_sample_rate),
+        "-sample_fmt", "s16",
+        "-f", "wav",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, input=audio_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0 or len(proc.stdout) < 100:
+        err_msg = proc.stderr.decode("utf-8", errors="ignore")[:300]
+        raise ValueError(f"FFmpeg audio normalization failed ({input_format} -> wav): {err_msg}")
+    return proc.stdout
 
 
 class AudioCacheService:
@@ -90,9 +138,9 @@ class AudioCacheService:
             emotion=emotion,
         )
 
-        saved_path = self.save_audio(cache_key, audio_bytes, extension=extension)
+        normalized_wav = await asyncio.to_thread(normalize_audio_to_wav, audio_bytes)
+        saved_path = self.save_audio(cache_key, normalized_wav, extension=extension)
         return saved_path, False
 
 
 audio_cache = AudioCacheService()
-

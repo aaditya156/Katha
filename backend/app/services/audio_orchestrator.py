@@ -23,9 +23,11 @@ class AudioOrchestrationService:
         self,
         episode_id: str,
         tts: BaseTTSProvider,
+        session_factory: Any = None,
     ) -> Path:
         """Synthesize all lines in parallel with bounded concurrency and assemble master track."""
-        async with async_session_factory() as db:
+        sf = session_factory or async_session_factory
+        async with sf() as db:
             episode = await db.scalar(select(Episode).where(Episode.id == episode_id))
             if not episode:
                 raise ValueError(f"Episode '{episode_id}' not found.")
@@ -107,7 +109,7 @@ class AudioOrchestrationService:
         output_file, timeline = await audio_assembler.assemble_episode(assembly_entries, master_path)
 
         # Update Episode in DB
-        async with async_session_factory() as db:
+        async with sf() as db:
             ep = await db.scalar(select(Episode).where(Episode.id == episode_id))
             if ep:
                 script_update = dict(ep.script) if ep.script else {}

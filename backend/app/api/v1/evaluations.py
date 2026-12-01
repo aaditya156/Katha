@@ -15,6 +15,9 @@ from app.schemas.evaluation import (
     EvaluationResult,
     EvaluationRunResponse,
     EvaluationSummaryMetrics,
+    HumanAnnotationSubmitRequest,
+    HumanEvaluationRecord,
+    HumanLabeledSample,
 )
 from app.services.evaluator import evaluator_service
 from app.services.experiments import experiment_runner
@@ -276,8 +279,107 @@ async def run_benchmark_experiment(
 @router.get("/calibration", response_model=CalibrationReport)
 async def get_judge_calibration_report(
     current_user: Annotated[User, Depends(get_current_active_user)],
+    provider: str = Query(default="mock"),
+    model_name: str = Query(default="gemini-1.5-pro"),
+    mode: Literal["LIVE", "MOCK"] = Query(default="MOCK"),
+    use_synthetic: bool = Query(default=False),
 ) -> CalibrationReport:
-    """Run calibration analysis against human ground-truth scripts (returns PENDING_HUMAN_ANNOTATION when empirical human annotations are pending)."""
-    return await evaluator_service.run_calibration()
+    """Run calibration analysis against genuine human ground-truth scripts (returns PENDING_HUMAN_ANNOTATION when empirical human annotations are missing)."""
+    from fastapi import HTTPException
+    from app.core.exceptions import LLMProviderError
+    from app.providers.factory import get_llm_provider
+    from app.services.evaluator import LLMJudgeEvaluator
+
+    try:
+        judge_llm = get_llm_provider(provider_name=provider, model_name=model_name, mode=mode)
+    except LLMProviderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Failed to initialize calibration judge '{provider}' in {mode} mode: {str(exc)}",
+        ) from exc
+
+    judge_evaluator = LLMJudgeEvaluator(llm_provider=judge_llm)
+    return await judge_evaluator.run_calibration(model_name=model_name, use_synthetic=use_synthetic)
+
+
+@router.get("/calibration/pending")
+async def list_pending_human_annotations(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+) -> list[dict[str, object]]:
+    """List golden test cases awaiting genuine human expert annotation."""
+    from app.eval.calibration_dataset import get_pending_annotation_queue
+
+    return get_pending_annotation_queue()
+
+
+@router.post("/calibration/annotations", response_model=HumanLabeledSample, status_code=status.HTTP_201_CREATED)
+async def submit_human_annotation(
+    req: HumanAnnotationSubmitRequest,
+    current_user: Annotated[User, Depends(get_current_active_user)],
+) -> HumanLabeledSample:
+    """Submit a verified human expert annotation for judge calibration."""
+    from datetime import datetime, timezone
+    from fastapi import HTTPException
+    from app.eval.calibration_dataset import save_human_annotation
+
+    required_dims = [
+        "narrative_coherence",
+        "character_consistency",
+        "dialogue_quality",
+        "plot_continuity",
+        "localization_quality",
+        "instruction_adherence",
+        "safety",
+    ]
+    missing = [d for d in required_dims if d not in req.dimension_scores]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Missing required rubric dimension scores: {missing}",
+        )
+    for dim, val in req.dimension_scores.items():
+        if val < 1.0 or val > 5.0:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Dimension '{dim}' score {val} must be between 1.0 and 5.0.",
+            )
+
+    composite = round(
+        (0.20 * req.dimension_scores["narrative_coherence"])
+        + (0.20 * req.dimension_scores["character_consistency"])
+        + (0.15 * req.dimension_scores["dialogue_quality"])
+        + (0.15 * req.dimension_scores["plot_continuity"])
+        + (0.15 * req.dimension_scores["localization_quality"])
+        + (0.10 * req.dimension_scores["instruction_adherence"])
+        + (0.05 * req.dimension_scores["safety"]),
+        2,
+    )
+
+    scores_with_composite = dict(req.dimension_scores)
+    scores_with_composite["composite"] = composite
+
+    human_eval = HumanEvaluationRecord(
+        evaluator_id=req.evaluator_id,
+        rubric_version="2.0.0",
+        evaluated_at=datetime.now(timezone.utc).isoformat(),
+        dimension_scores=req.dimension_scores,
+        dimension_rationales=req.dimension_rationales,
+        composite_score=composite,
+        is_verified=True,
+    )
+    sample = HumanLabeledSample(
+        sample_id=req.sample_id,
+        test_case_id=req.test_case_id or req.sample_id,
+        title=req.title,
+        target_language=req.target_language,
+        genre=req.genre,
+        reference_script=req.reference_script,
+        is_synthetic=False,
+        annotation_status="COMPLETED",
+        human_evaluation=human_eval,
+        human_scores=scores_with_composite,
+        human_notes=req.human_notes,
+    )
+    return save_human_annotation(sample)
 
 

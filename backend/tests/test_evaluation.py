@@ -315,11 +315,17 @@ async def test_evaluations_api_endpoints(
     golden_list = resp.json()
     assert len(golden_list) >= 30
 
-    # 2. Calibration API
-    resp = await client.get("/api/v1/evaluations/calibration", headers=auth_headers)
+    # 2. Calibration API (honest PENDING_HUMAN_ANNOTATION by default; synthetic when explicitly requested)
+    resp_pending = await client.get("/api/v1/evaluations/calibration", headers=auth_headers)
+    assert resp_pending.status_code == 200
+    assert resp_pending.json()["calibration_status"] == "PENDING_HUMAN_ANNOTATION"
+    assert resp_pending.json()["is_empirical"] is False
+
+    resp = await client.get("/api/v1/evaluations/calibration?use_synthetic=true", headers=auth_headers)
     assert resp.status_code == 200
     cal_data = resp.json()
     assert cal_data["total_samples"] >= 1
+    assert cal_data["calibration_status"] == "SYNTHETIC_TEST_ONLY"
     assert "spearman_correlation" in cal_data
 
     # 3. Create a series and episode to evaluate
