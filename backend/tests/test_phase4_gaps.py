@@ -156,9 +156,9 @@ async def test_async_process_audio_worker_claims_and_completes_job(
     test_user: User,
     tmp_path: Path,
 ) -> None:
+    from sqlalchemy.ext.asyncio import async_sessionmaker as real_async_sessionmaker
     from app.services.job_service import get_or_create_audio_job
     from app.workers.audio_tasks import _async_process_audio
-    from tests.conftest import TestAsyncSessionLocal, test_engine
 
     series = Series(title="Worker Audio Series", logline="Test", genre="drama", user_id=test_user.id)
     db_session.add(series)
@@ -185,11 +185,14 @@ async def test_async_process_audio_worker_claims_and_completes_job(
     fake_master = tmp_path / "master.wav"
     fake_master.write_bytes(b"RIFF" + b"\x00" * 200)
 
+    local_sf = real_async_sessionmaker(bind=db_session.bind, class_=AsyncSession, expire_on_commit=False)
+    mock_audio_engine = MagicMock()
+    mock_audio_engine.dispose = AsyncMock()
+
     settings = get_settings()
     with patch.object(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:"), \
-         patch.object(test_engine, "dispose", new_callable=AsyncMock), \
-         patch("app.workers.audio_tasks.create_async_engine", return_value=test_engine), \
-         patch("app.workers.audio_tasks.async_sessionmaker", return_value=TestAsyncSessionLocal), \
+         patch("app.workers.audio_tasks.create_async_engine", return_value=mock_audio_engine), \
+         patch("app.workers.audio_tasks.async_sessionmaker", return_value=local_sf), \
          patch("app.workers.audio_tasks.event_hub.initialize", new_callable=AsyncMock), \
          patch("app.workers.audio_tasks.event_hub.close", new_callable=AsyncMock), \
          patch(

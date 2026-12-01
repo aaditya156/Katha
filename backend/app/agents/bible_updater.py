@@ -113,16 +113,19 @@ async def bible_updater_node(state: KathaEpisodeState, llm: BaseLLMProvider) -> 
             },
         )
 
-        await event_hub.publish(
-            episode_id=episode_id,
-            event_type="pipeline_completed",
-            payload={
-                "episode_id": episode_id,
-                "title": cast_script.title,
-                "total_scenes": len(cast_script.scenes),
-                "total_lines": cast_script.total_lines,
-            },
-        )
+        try:
+            await event_hub.publish(
+                episode_id=episode_id,
+                event_type="pipeline_completed",
+                payload={
+                    "episode_id": episode_id,
+                    "title": cast_script.title,
+                    "total_scenes": len(cast_script.scenes),
+                    "total_lines": cast_script.total_lines,
+                },
+            )
+        except Exception as pub_exc:
+            logger.warning(f"[{episode_id}] Non-fatal failure publishing pipeline_completed event: {pub_exc}")
 
         return {
             "bible_updates": bible_updates,

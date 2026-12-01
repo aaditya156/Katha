@@ -755,14 +755,17 @@ async def test_terminal_succeeded_job_protected_from_redis_event_failure(
             raise RuntimeError("Redis connection dropped during terminal event publishing")
         return None
 
-    from tests.conftest import test_engine, TestAsyncSessionLocal
+    from sqlalchemy.ext.asyncio import async_sessionmaker as real_async_sessionmaker
     from app.core.config import get_settings
     settings = get_settings()
 
+    local_sf = real_async_sessionmaker(bind=db_session.bind, class_=AsyncSession, expire_on_commit=False)
+    mock_worker_engine = MagicMock()
+    mock_worker_engine.dispose = AsyncMock()
+
     with patch.object(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:"), \
-         patch.object(test_engine, "dispose", new_callable=AsyncMock), \
-         patch("app.workers.generation_tasks.create_async_engine", return_value=test_engine), \
-         patch("app.workers.generation_tasks.async_sessionmaker", return_value=TestAsyncSessionLocal), \
+         patch("app.workers.generation_tasks.create_async_engine", return_value=mock_worker_engine), \
+         patch("app.workers.generation_tasks.async_sessionmaker", return_value=local_sf), \
          patch("app.workers.generation_tasks.event_hub.initialize", new_callable=AsyncMock), \
          patch("app.workers.generation_tasks.event_hub.close", new_callable=AsyncMock), \
          patch("app.workers.generation_tasks.event_hub.publish", side_effect=selective_publish):
@@ -795,14 +798,17 @@ async def test_abandoned_job_recovery_when_lease_expires(
     db_session.add(job)
     await db_session.commit()
 
-    from tests.conftest import test_engine, TestAsyncSessionLocal
+    from sqlalchemy.ext.asyncio import async_sessionmaker as real_async_sessionmaker
     from app.core.config import get_settings
     settings = get_settings()
 
+    local_sf = real_async_sessionmaker(bind=db_session.bind, class_=AsyncSession, expire_on_commit=False)
+    mock_recovery_engine = MagicMock()
+    mock_recovery_engine.dispose = AsyncMock()
+
     with patch.object(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:"), \
-         patch.object(test_engine, "dispose", new_callable=AsyncMock), \
-         patch("app.services.job_service.create_async_engine", return_value=test_engine), \
-         patch("app.services.job_service.async_sessionmaker", return_value=TestAsyncSessionLocal), \
+         patch("app.services.job_service.create_async_engine", return_value=mock_recovery_engine), \
+         patch("app.services.job_service.async_sessionmaker", return_value=local_sf), \
          patch("app.services.job_service.dispatch_generation_task", return_value="redispatched-task-id"):
         count = await recover_abandoned_jobs()
 
