@@ -99,6 +99,9 @@ class HumanEvaluationRecord(BaseModel):
     dimension_rationales: dict[str, str] = Field(..., description="Specific rationales and evidence cited by annotator")
     composite_score: float = Field(..., ge=1.0, le=5.0)
     is_verified: bool = Field(default=False, description="Whether rating has passed independent inter-annotator review")
+    verifier_id: str | None = Field(default=None, description="ID of independent reviewer who verified this annotation")
+    verified_at: str | None = Field(default=None, description="ISO 8601 timestamp of independent verification")
+    verification_notes: str = Field(default="", description="Notes from independent verifier")
 
 
 class HumanLabeledSample(BaseModel):
@@ -135,6 +138,15 @@ class HumanAnnotationSubmitRequest(BaseModel):
     dimension_scores: dict[str, float] = Field(...)
     dimension_rationales: dict[str, str] = Field(default_factory=dict)
     human_notes: str = ""
+
+
+class HumanAnnotationVerifyRequest(BaseModel):
+    """Request payload for independent verification of a human-labeled annotation."""
+
+    model_config = ConfigDict(strict=True)
+
+    verifier_id: str = Field(..., min_length=1, description="Independent reviewer ID (must differ from original annotator)")
+    verification_notes: str = ""
 
 
 class CalibrationReport(BaseModel):

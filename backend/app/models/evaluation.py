@@ -99,3 +99,40 @@ class BenchmarkExperiment(Base, UUIDMixin, TimestampMixin):
         nullable=False,
         default=dict,
     )
+
+
+class HumanCalibrationAnnotation(Base, UUIDMixin, TimestampMixin):
+    """Durable PostgreSQL-backed storage for human-labeled script calibration annotations."""
+
+    __tablename__ = "human_calibration_annotations"
+
+    sample_id: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    test_case_id: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    target_language: Mapped[str] = mapped_column(String(50), nullable=False)
+    genre: Mapped[str] = mapped_column(String(100), nullable=False)
+    reference_script: Mapped[str] = mapped_column(Text, nullable=False)
+
+    evaluator_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    submitted_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+
+    is_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    verifier_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    verified_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    verified_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    verification_notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+    rubric_version: Mapped[str] = mapped_column(String(20), default="2.0.0", nullable=False)
+    evaluated_at: Mapped[str] = mapped_column(String(64), nullable=False)
+    dimension_scores: Mapped[dict[str, float]] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict
+    )
+    dimension_rationales: Mapped[dict[str, str]] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict
+    )
+    composite_score: Mapped[float] = mapped_column(Float, nullable=False)
+    human_notes: Mapped[str] = mapped_column(Text, default="", nullable=False)

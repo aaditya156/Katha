@@ -1,7 +1,11 @@
+from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
 from typing import Any
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.models.evaluation import HumanCalibrationAnnotation
 from app.schemas.evaluation import HumanEvaluationRecord, HumanLabeledSample
 
 
@@ -413,20 +417,197 @@ HUMAN_ANNOTATIONS_PATH = Path(__file__).parent / "human_annotations.json"
 
 def load_synthetic_calibration_fixtures() -> list[HumanLabeledSample]:
     """Load deterministic synthetic fixtures for CI / unit test validation."""
-    return [HumanLabeledSample.model_validate(_normalize_sample_scores(item)) for item in SYNTHETIC_CALIBRATION_FIXTURES]
+    fixtures: list[HumanLabeledSample] = []
+    for item in SYNTHETIC_CALIBRATION_FIXTURES:
+        normalized = _normalize_sample_scores(item)
+        normalized["is_synthetic"] = True
+        normalized["annotation_status"] = "SYNTHETIC_FIXTURE"
+        fixtures.append(HumanLabeledSample.model_validate(normalized))
+    return fixtures
 
 
-def load_human_ground_truth_dataset(annotations_path: Path | None = None) -> list[HumanLabeledSample]:
+def load_human_ground_truth_dataset(
+    annotations_path: Path | None = None,
+    verified_only: bool = True,
+) -> list[HumanLabeledSample]:
     """Load empirical human ground truth dataset (from in-memory list and persisted JSON store)."""
-    samples = [HumanLabeledSample.model_validate(_normalize_sample_scores(item)) for item in HUMAN_GROUND_TRUTH_DATASET]
+    raw_candidates = [HumanLabeledSample.model_validate(_normalize_sample_scores(item)) for item in HUMAN_GROUND_TRUTH_DATASET]
     path = annotations_path or HUMAN_ANNOTATIONS_PATH
     if path.exists():
         raw_items = json.loads(path.read_text(encoding="utf-8"))
         for item in raw_items:
-            parsed = HumanLabeledSample.model_validate(_normalize_sample_scores(item))
-            if not parsed.is_synthetic and parsed.annotation_status == "COMPLETED":
-                samples.append(parsed)
+            raw_candidates.append(HumanLabeledSample.model_validate(_normalize_sample_scores(item)))
+
+    samples: list[HumanLabeledSample] = []
+    for parsed in raw_candidates:
+        if parsed.is_synthetic or parsed.annotation_status != "COMPLETED":
+            continue
+        if not parsed.reference_script or not parsed.reference_script.strip():
+            continue
+        if verified_only and (parsed.human_evaluation is None or not parsed.human_evaluation.is_verified):
+            continue
+        samples.append(parsed)
     return samples
+
+
+def _orm_to_human_labeled_sample(row: HumanCalibrationAnnotation) -> HumanLabeledSample:
+    scores = dict(row.dimension_scores)
+    scores["composite"] = row.composite_score
+    human_eval = HumanEvaluationRecord(
+        evaluator_id=row.evaluator_id,
+        rubric_version=row.rubric_version,
+        evaluated_at=row.evaluated_at,
+        dimension_scores=row.dimension_scores,
+        dimension_rationales=row.dimension_rationales,
+        composite_score=row.composite_score,
+        is_verified=row.is_verified,
+        verifier_id=row.verifier_id,
+        verified_at=row.verified_at,
+        verification_notes=row.verification_notes,
+    )
+    return HumanLabeledSample.model_validate(
+        _normalize_sample_scores({
+            "sample_id": row.sample_id,
+            "test_case_id": row.test_case_id,
+            "title": row.title,
+            "target_language": row.target_language,
+            "genre": row.genre,
+            "reference_script": row.reference_script,
+            "is_synthetic": False,
+            "annotation_status": "COMPLETED",
+            "human_evaluation": human_eval.model_dump(),
+            "human_scores": scores,
+            "human_notes": row.human_notes,
+        })
+    )
+
+
+async def load_human_ground_truth_from_db(
+    db: AsyncSession,
+    verified_only: bool = True,
+) -> list[HumanLabeledSample]:
+    """Load durable empirical human-labeled samples from PostgreSQL/SQLAlchemy."""
+    stmt = select(HumanCalibrationAnnotation)
+    if verified_only:
+        stmt = stmt.where(HumanCalibrationAnnotation.is_verified.is_(True))
+    rows = (await db.scalars(stmt)).all()
+    results: list[HumanLabeledSample] = []
+    for row in rows:
+        if not row.reference_script or not row.reference_script.strip():
+            continue
+        results.append(_orm_to_human_labeled_sample(row))
+    return results
+
+
+async def save_human_annotation_db(
+    db: AsyncSession,
+    sample: HumanLabeledSample,
+    submitted_by_user_id: str | None = None,
+) -> HumanLabeledSample:
+    """Persist a human-labeled annotation to the database (always starts unverified)."""
+    if sample.is_synthetic or sample.annotation_status != "COMPLETED" or sample.human_evaluation is None:
+        raise ValueError("Only completed non-synthetic human annotations can be saved.")
+    if not sample.reference_script or not sample.reference_script.strip():
+        raise ValueError("A valid non-empty reference_script is required for human calibration.")
+
+    existing = await db.scalar(
+        select(HumanCalibrationAnnotation).where(HumanCalibrationAnnotation.sample_id == sample.sample_id)
+    )
+    if existing:
+        existing.test_case_id = sample.test_case_id
+        existing.title = sample.title
+        existing.target_language = sample.target_language
+        existing.genre = sample.genre
+        existing.reference_script = sample.reference_script
+        existing.evaluator_id = sample.human_evaluation.evaluator_id
+        existing.submitted_by_user_id = submitted_by_user_id
+        existing.is_verified = False
+        existing.verifier_id = None
+        existing.verified_by_user_id = None
+        existing.verified_at = None
+        existing.verification_notes = ""
+        existing.rubric_version = sample.human_evaluation.rubric_version
+        existing.evaluated_at = sample.human_evaluation.evaluated_at
+        existing.dimension_scores = sample.human_evaluation.dimension_scores
+        existing.dimension_rationales = sample.human_evaluation.dimension_rationales
+        existing.composite_score = sample.human_evaluation.composite_score
+        existing.human_notes = sample.human_notes
+        row = existing
+    else:
+        row = HumanCalibrationAnnotation(
+            sample_id=sample.sample_id,
+            test_case_id=sample.test_case_id,
+            title=sample.title,
+            target_language=sample.target_language,
+            genre=sample.genre,
+            reference_script=sample.reference_script,
+            evaluator_id=sample.human_evaluation.evaluator_id,
+            submitted_by_user_id=submitted_by_user_id,
+            is_verified=False,
+            rubric_version=sample.human_evaluation.rubric_version,
+            evaluated_at=sample.human_evaluation.evaluated_at,
+            dimension_scores=sample.human_evaluation.dimension_scores,
+            dimension_rationales=sample.human_evaluation.dimension_rationales,
+            composite_score=sample.human_evaluation.composite_score,
+            human_notes=sample.human_notes,
+        )
+        db.add(row)
+
+    await db.commit()
+    await db.refresh(row)
+    return _orm_to_human_labeled_sample(row)
+
+
+async def verify_human_annotation_db(
+    db: AsyncSession,
+    sample_id: str,
+    verifier_id: str,
+    verified_by_user_id: str | None = None,
+    verification_notes: str = "",
+) -> HumanLabeledSample:
+    """Independently verify a human annotation. Rejects self-verification by the original annotator."""
+    row = await db.scalar(
+        select(HumanCalibrationAnnotation).where(HumanCalibrationAnnotation.sample_id == sample_id)
+    )
+    if not row:
+        raise KeyError(f"Human calibration annotation '{sample_id}' not found.")
+
+    if row.evaluator_id.strip().lower() == verifier_id.strip().lower():
+        raise PermissionError("Independent verification required: original annotator cannot verify their own annotation.")
+    if row.submitted_by_user_id is not None and verified_by_user_id is not None and row.submitted_by_user_id == verified_by_user_id:
+        raise PermissionError("Independent verification required: submitting user cannot verify their own annotation.")
+
+    row.is_verified = True
+    row.verifier_id = verifier_id
+    row.verified_by_user_id = verified_by_user_id
+    row.verified_at = datetime.now(timezone.utc).isoformat()
+    row.verification_notes = verification_notes
+    await db.commit()
+    await db.refresh(row)
+    return _orm_to_human_labeled_sample(row)
+
+
+async def get_pending_annotation_queue_db(db: AsyncSession) -> list[dict[str, Any]]:
+    """Return golden dataset test cases that do not yet have verified human annotations in DB."""
+    from app.eval.golden_dataset import load_golden_dataset
+
+    rows = (await db.scalars(select(HumanCalibrationAnnotation))).all()
+    verified_ids = {r.sample_id for r in rows if r.is_verified}
+    verified_case_ids = {r.test_case_id for r in rows if r.is_verified and r.test_case_id}
+
+    pending: list[dict[str, Any]] = []
+    for case in load_golden_dataset():
+        if case.id not in verified_ids and case.id not in verified_case_ids:
+            pending.append({
+                "sample_id": case.id,
+                "test_case_id": case.id,
+                "title": case.title,
+                "target_language": case.target_language,
+                "genre": case.genre,
+                "premise": case.premise,
+                "annotation_status": "PENDING_HUMAN_ANNOTATION",
+            })
+    return pending
 
 
 def save_human_annotation(

@@ -544,6 +544,7 @@ async def test_calibration_no_fallback_metrics_pending_dimensions():
         title="Sparse Test Case",
         target_language="english",
         genre="drama",
+        annotation_status="COMPLETED",
         reference_script="Speaker: Test script dialogue line.",
         human_evaluation=HumanEvaluationRecord(
             evaluator_id="annotator_sparse",
@@ -557,6 +558,7 @@ async def test_calibration_no_fallback_metrics_pending_dimensions():
                 "narrative_coherence": "Coherent line.",
             },
             composite_score=4.5,
+            is_verified=True,
         ),
         human_scores={"narrative_coherence": 4.5},
     )

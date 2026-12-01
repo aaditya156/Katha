@@ -16,6 +16,7 @@ from app.schemas.evaluation import (
     EvaluationRunResponse,
     EvaluationSummaryMetrics,
     HumanAnnotationSubmitRequest,
+    HumanAnnotationVerifyRequest,
     HumanEvaluationRecord,
     HumanLabeledSample,
 )
@@ -279,14 +280,16 @@ async def run_benchmark_experiment(
 @router.get("/calibration", response_model=CalibrationReport)
 async def get_judge_calibration_report(
     current_user: Annotated[User, Depends(get_current_active_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
     provider: str = Query(default="mock"),
     model_name: str = Query(default="gemini-1.5-pro"),
     mode: Literal["LIVE", "MOCK"] = Query(default="MOCK"),
     use_synthetic: bool = Query(default=False),
 ) -> CalibrationReport:
-    """Run calibration analysis against genuine human ground-truth scripts (returns PENDING_HUMAN_ANNOTATION when empirical human annotations are missing)."""
+    """Run calibration analysis against verified human ground-truth scripts (returns PENDING_HUMAN_ANNOTATION when verified human annotations are missing)."""
     from fastapi import HTTPException
     from app.core.exceptions import LLMProviderError
+    from app.eval.calibration_dataset import load_human_ground_truth_from_db
     from app.providers.factory import get_llm_provider
     from app.services.evaluator import LLMJudgeEvaluator
 
@@ -299,28 +302,34 @@ async def get_judge_calibration_report(
         ) from exc
 
     judge_evaluator = LLMJudgeEvaluator(llm_provider=judge_llm)
-    return await judge_evaluator.run_calibration(model_name=model_name, use_synthetic=use_synthetic)
+    if use_synthetic:
+        return await judge_evaluator.run_calibration(model_name=model_name, use_synthetic=True)
+
+    verified_samples = await load_human_ground_truth_from_db(db, verified_only=True)
+    return await judge_evaluator.run_calibration(samples=verified_samples, model_name=model_name, use_synthetic=False)
 
 
 @router.get("/calibration/pending")
 async def list_pending_human_annotations(
     current_user: Annotated[User, Depends(get_current_active_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
 ) -> list[dict[str, object]]:
-    """List golden test cases awaiting genuine human expert annotation."""
-    from app.eval.calibration_dataset import get_pending_annotation_queue
+    """List golden test cases awaiting verified human expert annotation."""
+    from app.eval.calibration_dataset import get_pending_annotation_queue_db
 
-    return get_pending_annotation_queue()
+    return await get_pending_annotation_queue_db(db)
 
 
 @router.post("/calibration/annotations", response_model=HumanLabeledSample, status_code=status.HTTP_201_CREATED)
 async def submit_human_annotation(
     req: HumanAnnotationSubmitRequest,
     current_user: Annotated[User, Depends(get_current_active_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
 ) -> HumanLabeledSample:
-    """Submit a verified human expert annotation for judge calibration."""
+    """Submit a human expert annotation for independent verification and judge calibration."""
     from datetime import datetime, timezone
     from fastapi import HTTPException
-    from app.eval.calibration_dataset import save_human_annotation
+    from app.eval.calibration_dataset import save_human_annotation_db
 
     required_dims = [
         "narrative_coherence",
@@ -380,6 +389,31 @@ async def submit_human_annotation(
         human_scores=scores_with_composite,
         human_notes=req.human_notes,
     )
-    return save_human_annotation(sample)
+    return await save_human_annotation_db(db, sample, submitted_by_user_id=current_user.id)
+
+
+@router.post("/calibration/annotations/{sample_id}/verify", response_model=HumanLabeledSample)
+async def verify_human_annotation(
+    sample_id: str,
+    req: HumanAnnotationVerifyRequest,
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> HumanLabeledSample:
+    """Independently verify a submitted human annotation. Original annotator cannot verify their own work."""
+    from fastapi import HTTPException
+    from app.eval.calibration_dataset import verify_human_annotation_db
+
+    try:
+        return await verify_human_annotation_db(
+            db=db,
+            sample_id=sample_id,
+            verifier_id=req.verifier_id,
+            verified_by_user_id=current_user.id,
+            verification_notes=req.verification_notes,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
 

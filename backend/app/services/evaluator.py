@@ -200,7 +200,21 @@ class LLMJudgeEvaluator:
         elif use_synthetic:
             dataset = load_synthetic_calibration_fixtures()
         else:
-            dataset = load_human_ground_truth_dataset()
+            dataset = load_human_ground_truth_dataset(verified_only=True)
+
+        # For empirical calibration, strictly require verified non-synthetic samples with valid reference_script
+        if not use_synthetic:
+            dataset = [
+                s
+                for s in dataset
+                if s.is_synthetic
+                or (
+                    s.annotation_status == "COMPLETED"
+                    and s.human_evaluation is not None
+                    and s.human_evaluation.is_verified
+                    and bool(s.reference_script and s.reference_script.strip())
+                )
+            ]
 
         dimensions = [
             "narrative_coherence",
@@ -243,11 +257,19 @@ class LLMJudgeEvaluator:
         judge_ratings: dict[str, list[float]] = {dim: [] for dim in dimensions}
 
         for sample in dataset:
-            script_input = (
-                sample.reference_script
-                if sample.reference_script.strip()
-                else f"Title: {sample.title}\nLanguage: {sample.target_language}\nNotes: {sample.human_notes}"
-            )
+            if not sample.is_synthetic:
+                if not sample.reference_script or not sample.reference_script.strip():
+                    raise ValueError(
+                        f"Empirical calibration sample '{sample.sample_id}' is missing a valid reference_script."
+                    )
+                script_input = sample.reference_script
+            else:
+                # Synthetic fixtures do not masquerade human_notes as a reference script
+                script_input = (
+                    sample.reference_script
+                    if sample.reference_script.strip()
+                    else f"Title: {sample.title}\nLanguage: {sample.target_language}\nGenre: {sample.genre}"
+                )
             eval_res = await self.evaluate_script(
                 script=script_input,
                 outline=f"Genre: {sample.genre}",

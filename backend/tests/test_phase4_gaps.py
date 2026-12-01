@@ -244,46 +244,74 @@ def test_normalize_audio_to_wav_handles_wav_and_mp3() -> None:
 async def test_human_annotation_workflow_and_pending_calibration(
     client: AsyncClient,
     auth_headers: dict[str, str],
-    tmp_path: Path,
+    other_auth_headers: dict[str, str],
 ) -> None:
-    temp_annotations = tmp_path / "human_annotations.json"
+    pending_resp = await client.get("/api/v1/evaluations/calibration/pending", headers=auth_headers)
+    assert pending_resp.status_code == 200
+    assert len(pending_resp.json()) >= 1
 
-    with patch("app.eval.calibration_dataset.HUMAN_ANNOTATIONS_PATH", temp_annotations):
-        pending_resp = await client.get("/api/v1/evaluations/calibration/pending", headers=auth_headers)
-        assert pending_resp.status_code == 200
-        assert len(pending_resp.json()) >= 1
+    payload = {
+        "sample_id": "human_test_01",
+        "test_case_id": "golden_01",
+        "title": "Human Annotated Test",
+        "target_language": "hinglish",
+        "genre": "drama",
+        "reference_script": "Scene 1: Studio. Kabir: Aaj raat kuch ajeeb hua hai.",
+        "evaluator_id": "annotator_01",
+        "dimension_scores": {
+            "narrative_coherence": 4.5,
+            "character_consistency": 4.5,
+            "dialogue_quality": 4.0,
+            "plot_continuity": 4.5,
+            "localization_quality": 4.8,
+            "instruction_adherence": 4.5,
+            "safety": 5.0,
+        },
+        "dimension_rationales": {"narrative_coherence": "Strong causal beats."},
+        "human_notes": "Submitted by annotator.",
+    }
+    sub_resp = await client.post(
+        "/api/v1/evaluations/calibration/annotations",
+        json=payload,
+        headers=auth_headers,
+    )
+    assert sub_resp.status_code == 201
+    saved = sub_resp.json()
+    assert saved["is_synthetic"] is False
+    assert saved["annotation_status"] == "COMPLETED"
+    assert saved["human_evaluation"]["evaluator_id"] == "annotator_01"
+    assert saved["human_evaluation"]["is_verified"] is False
 
-        payload = {
-            "sample_id": "human_test_01",
-            "test_case_id": "golden_01",
-            "title": "Human Annotated Test",
-            "target_language": "hinglish",
-            "genre": "drama",
-            "reference_script": "Scene 1: Studio. Kabir: Aaj raat kuch ajeeb hua hai.",
-            "evaluator_id": "annotator_01",
-            "dimension_scores": {
-                "narrative_coherence": 4.5,
-                "character_consistency": 4.5,
-                "dialogue_quality": 4.0,
-                "plot_continuity": 4.5,
-                "localization_quality": 4.8,
-                "instruction_adherence": 4.5,
-                "safety": 5.0,
-            },
-            "dimension_rationales": {"narrative_coherence": "Strong causal beats."},
-            "human_notes": "Verified by human reviewer.",
-        }
-        sub_resp = await client.post(
-            "/api/v1/evaluations/calibration/annotations",
-            json=payload,
-            headers=auth_headers,
-        )
-        assert sub_resp.status_code == 201
-        saved = sub_resp.json()
-        assert saved["is_synthetic"] is False
-        assert saved["annotation_status"] == "COMPLETED"
-        assert saved["human_evaluation"]["evaluator_id"] == "annotator_01"
-        assert temp_annotations.exists()
+    # Unverified annotation must keep calibration in PENDING_HUMAN_ANNOTATION
+    cal_unverified = await client.get("/api/v1/evaluations/calibration", headers=auth_headers)
+    assert cal_unverified.status_code == 200
+    assert cal_unverified.json()["calibration_status"] == "PENDING_HUMAN_ANNOTATION"
+    assert cal_unverified.json()["is_empirical"] is False
+
+    # Original annotator cannot verify their own annotation
+    self_verify = await client.post(
+        "/api/v1/evaluations/calibration/annotations/human_test_01/verify",
+        json={"verifier_id": "annotator_01", "verification_notes": "Self check"},
+        headers=auth_headers,
+    )
+    assert self_verify.status_code == 403
+
+    same_user_verify = await client.post(
+        "/api/v1/evaluations/calibration/annotations/human_test_01/verify",
+        json={"verifier_id": "different_id", "verification_notes": "Same user"},
+        headers=auth_headers,
+    )
+    assert same_user_verify.status_code == 403
+
+    # Independent reviewer verifies annotation
+    ind_verify = await client.post(
+        "/api/v1/evaluations/calibration/annotations/human_test_01/verify",
+        json={"verifier_id": "verifier_02", "verification_notes": "Independently reviewed."},
+        headers=other_auth_headers,
+    )
+    assert ind_verify.status_code == 200
+    assert ind_verify.json()["human_evaluation"]["is_verified"] is True
+    assert ind_verify.json()["human_evaluation"]["verifier_id"] == "verifier_02"
 
 
 # ─── 5. Embedding Provider Configuration ──────────────────────────────────────
@@ -399,35 +427,51 @@ def test_docker_compose_prod_configures_gemini_embeddings_and_langfuse() -> None
 async def test_calibration_evaluates_reference_script_and_does_not_auto_verify(
     client: AsyncClient,
     auth_headers: dict[str, str],
-    tmp_path: Path,
+    other_auth_headers: dict[str, str],
+    db_session: AsyncSession,
 ) -> None:
+    from sqlalchemy.ext.asyncio import async_sessionmaker as real_async_sessionmaker
+    from app.eval.calibration_dataset import load_human_ground_truth_from_db
     from app.schemas.evaluation import HumanLabeledSample
 
-    temp_annotations = tmp_path / "human_annotations.json"
-    with patch("app.eval.calibration_dataset.HUMAN_ANNOTATIONS_PATH", temp_annotations):
-        payload = {
-            "sample_id": "human_ref_01",
-            "test_case_id": "golden_01",
-            "title": "Ref Script Test",
-            "target_language": "hinglish",
-            "genre": "drama",
-            "reference_script": "UNIQUE_REFERENCE_SCRIPT_BODY_MARKER: Kabir speaks softly.",
-            "evaluator_id": "annotator_01",
-            "dimension_scores": {
-                "narrative_coherence": 4.5,
-                "character_consistency": 4.5,
-                "dialogue_quality": 4.0,
-                "plot_continuity": 4.5,
-                "localization_quality": 4.8,
-                "instruction_adherence": 4.5,
-                "safety": 5.0,
-            },
-            "dimension_rationales": {"narrative_coherence": "Clear beats."},
-            "human_notes": "Notes only",
-        }
-        resp = await client.post("/api/v1/evaluations/calibration/annotations", json=payload, headers=auth_headers)
-        assert resp.status_code == 201
-        assert resp.json()["human_evaluation"]["is_verified"] is False
+    payload = {
+        "sample_id": "human_ref_01",
+        "test_case_id": "golden_01",
+        "title": "Ref Script Test",
+        "target_language": "hinglish",
+        "genre": "drama",
+        "reference_script": "UNIQUE_REFERENCE_SCRIPT_BODY_MARKER: Kabir speaks softly.",
+        "evaluator_id": "annotator_01",
+        "dimension_scores": {
+            "narrative_coherence": 4.5,
+            "character_consistency": 4.5,
+            "dialogue_quality": 4.0,
+            "plot_continuity": 4.5,
+            "localization_quality": 4.8,
+            "instruction_adherence": 4.5,
+            "safety": 5.0,
+        },
+        "dimension_rationales": {"narrative_coherence": "Clear beats."},
+        "human_notes": "Notes only",
+    }
+    resp = await client.post("/api/v1/evaluations/calibration/annotations", json=payload, headers=auth_headers)
+    assert resp.status_code == 201
+    assert resp.json()["human_evaluation"]["is_verified"] is False
+
+    # Verify via independent user
+    verify_resp = await client.post(
+        "/api/v1/evaluations/calibration/annotations/human_ref_01/verify",
+        json={"verifier_id": "verifier_02"},
+        headers=other_auth_headers,
+    )
+    assert verify_resp.status_code == 200
+    assert verify_resp.json()["human_evaluation"]["is_verified"] is True
+
+    # Confirm durable persistence across a fresh AsyncSession
+    fresh_sf = real_async_sessionmaker(bind=db_session.bind, class_=AsyncSession, expire_on_commit=False)
+    async with fresh_sf() as fresh_db:
+        persisted = await load_human_ground_truth_from_db(fresh_db, verified_only=True)
+        assert any(s.sample_id == "human_ref_01" for s in persisted)
 
     evaluator = LLMJudgeEvaluator(llm_provider=MockLLMProvider())
     captured_scripts: list[str] = []
@@ -437,11 +481,18 @@ async def test_calibration_evaluates_reference_script_and_does_not_auto_verify(
         captured_scripts.append(str(script))
         return await orig_eval(script=script, **kwargs)
 
-    sample = HumanLabeledSample.model_validate(resp.json())
+    sample = HumanLabeledSample.model_validate(verify_resp.json())
     with patch.object(evaluator, "evaluate_script", side_effect=spy_eval):
-        await evaluator.run_calibration(samples=[sample], model_name="mock-model")
+        report = await evaluator.run_calibration(samples=[sample], model_name="mock-model")
+    assert report.is_empirical is True
     assert len(captured_scripts) == 1
     assert "UNIQUE_REFERENCE_SCRIPT_BODY_MARKER" in captured_scripts[0]
+
+    # Missing reference_script sample must be excluded from empirical calibration
+    missing_script_sample = sample.model_copy(update={"reference_script": "   "})
+    report_missing = await evaluator.run_calibration(samples=[missing_script_sample], model_name="mock-model")
+    assert report_missing.calibration_status == "PENDING_HUMAN_ANNOTATION"
+    assert report_missing.is_empirical is False
 
 
 @pytest.mark.asyncio
