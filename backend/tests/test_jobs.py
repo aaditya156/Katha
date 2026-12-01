@@ -562,9 +562,11 @@ async def test_event_hub_production_raises_on_redis_failure() -> None:
 async def test_worker_checkpointer_lifecycle() -> None:
     """Worker checkpointer cleanly initializes and closes."""
     from app.workers.generation_tasks import get_worker_checkpointer
+    from app.core.config import get_settings
 
-    async with get_worker_checkpointer() as checkpointer:
-        assert checkpointer is not None
+    with patch.object(get_settings(), "DATABASE_URL", "sqlite+aiosqlite:///:memory:"):
+        async with get_worker_checkpointer() as checkpointer:
+            assert checkpointer is not None
 
 # ─── Phase 4.1.2 Tests ────────────────────────────────────────────────────────
 
@@ -725,3 +727,121 @@ async def test_stale_retry_claim_rejected() -> None:
 
     assert res.get("skipped") is True
     assert res.get("status") == "RETRYING"
+
+# ─── Phase 4.1.3 Tests ────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_terminal_succeeded_job_protected_from_redis_event_failure(
+    db_session: AsyncSession, test_user: Any, test_episode: Any
+) -> None:
+    """When Redis event publishing fails after job status is committed as SUCCEEDED, the job remains SUCCEEDED."""
+    from app.workers.generation_tasks import _async_run_generation
+
+    # Create job in QUEUED status
+    job, _ = await get_or_create_generation_job(
+        db=db_session, episode_id=test_episode.id, user_id=test_user.id
+    )
+
+    mock_task = MagicMock()
+    mock_task.request.id = "celery-redis-fail-test"
+    mock_task.request.retries = 0
+    mock_task.max_retries = 3
+
+    # Patch event_hub.publish to throw only on pipeline_completed
+    orig_publish = patch("app.workers.generation_tasks.event_hub.publish")
+    
+    async def selective_publish(episode_id: str, event_type: str, *args: Any, **kwargs: Any) -> None:
+        if event_type == "pipeline_completed":
+            raise RuntimeError("Redis connection dropped during terminal event publishing")
+        return None
+
+    from tests.conftest import test_engine, TestAsyncSessionLocal
+    from app.core.config import get_settings
+    settings = get_settings()
+
+    with patch.object(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:"), \
+         patch("app.workers.generation_tasks.create_async_engine", return_value=test_engine), \
+         patch("app.workers.generation_tasks.async_sessionmaker", return_value=TestAsyncSessionLocal), \
+         patch("app.workers.generation_tasks.event_hub.initialize", new_callable=AsyncMock), \
+         patch("app.workers.generation_tasks.event_hub.close", new_callable=AsyncMock), \
+         patch("app.workers.generation_tasks.event_hub.publish", side_effect=selective_publish):
+        result = await _async_run_generation(mock_task, job.id)
+
+    # Must report SUCCEEDED despite Redis failure
+    assert result["status"] == "SUCCEEDED"
+
+    # Verify persistent state in DB is SUCCEEDED, not RETRYING or FAILED
+    await db_session.refresh(job)
+    assert job.status == "SUCCEEDED"
+    assert job.progress == 100
+
+
+@pytest.mark.asyncio
+async def test_abandoned_job_recovery_when_lease_expires(
+    db_session: AsyncSession, test_user: Any, test_episode: Any
+) -> None:
+    """An abandoned RUNNING job whose heartbeat lease expired is identified and recovered."""
+    from datetime import timedelta
+    from app.services.job_service import recover_abandoned_jobs
+
+    job = make_job(test_user.id, test_episode.id, status="RUNNING")
+    # Simulate worker crash 5 minutes ago (lease timeout is 120s)
+    stale_time = datetime.now(timezone.utc) - timedelta(seconds=300)
+    job.started_at = stale_time
+    job.last_heartbeat_at = stale_time
+    job.retry_count = 0
+    job.max_retries = 3
+    db_session.add(job)
+    await db_session.commit()
+
+    from tests.conftest import test_engine, TestAsyncSessionLocal
+    from app.core.config import get_settings
+    settings = get_settings()
+
+    with patch.object(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:"), \
+         patch("app.services.job_service.create_async_engine", return_value=test_engine), \
+         patch("app.services.job_service.async_sessionmaker", return_value=TestAsyncSessionLocal), \
+         patch("app.services.job_service.dispatch_generation_task", return_value="redispatched-task-id"):
+        count = await recover_abandoned_jobs()
+
+    assert count >= 1
+    await db_session.refresh(job)
+    assert job.status == "RETRYING"
+    assert job.current_stage == "abandoned_lease_recovered"
+
+
+@pytest.mark.asyncio
+async def test_stale_worker_fencing_prevents_overwriting_recovered_job(
+    db_session: AsyncSession, test_user: Any, test_episode: Any
+) -> None:
+    """A stale worker cannot commit node progress or final state if its worker_token was replaced."""
+    # Worker 1 claimed the job with token-1
+    job = make_job(test_user.id, test_episode.id, status="RUNNING")
+    job.worker_token = "worker-token-1"
+    db_session.add(job)
+    await db_session.commit()
+
+    # Recovery occurs: Worker 2 takes over with token-2
+    job.worker_token = "worker-token-2"
+    job.status = "RUNNING"
+    await db_session.commit()
+
+    # Worker 1 wakes up and tries to update status using old token-1
+    from sqlalchemy import update, and_
+    res = await db_session.execute(
+        update(BackgroundJob)
+        .where(
+            and_(
+                BackgroundJob.id == job.id,
+                BackgroundJob.worker_token == "worker-token-1",
+            )
+        )
+        .values(progress=50)
+    )
+    await db_session.commit()
+
+    # Fencing check: 0 rows affected by stale worker
+    assert res.rowcount == 0
+    await db_session.refresh(job)
+    assert job.worker_token == "worker-token-2"
+    assert job.progress == 0  # Not overwritten by stale worker

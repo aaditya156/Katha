@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     CELERY_TASK_TIME_LIMIT: int = 600  # 10 min hard limit
     CELERY_TASK_SOFT_TIME_LIMIT: int = 540  # 9 min soft
     CELERY_MAX_RETRIES: int = 3
+    JOB_LEASE_TIMEOUT_SECONDS: int = 120  # Max seconds without heartbeat before job considered abandoned
 
     @field_validator("DATABASE_URL")
     @classmethod

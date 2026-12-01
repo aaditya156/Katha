@@ -12,9 +12,9 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select, and_, update
+from sqlalchemy import select, and_, or_, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 
 from app.models.job import BackgroundJob
 from app.core.exceptions import AuthorizationFailedException
@@ -117,7 +117,6 @@ async def redispatch_pending_jobs() -> int:
     Recovery: redispatch genuinely un-dispatched QUEUED jobs (celery_task_id is None).
     Called on startup to recover from crash between DB commit and Celery broker dispatch.
     """
-    from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
     from app.core.config import get_settings
     settings = get_settings()
 
@@ -153,6 +152,64 @@ async def redispatch_pending_jobs() -> int:
     finally:
         await engine.dispose()
     return count
+
+
+async def recover_abandoned_jobs() -> int:
+    """
+    Find abandoned RUNNING jobs whose heartbeat lease expired and recover them
+    to RETRYING so they resume from checkpoint, or mark FAILED if retries exhausted.
+    """
+    from datetime import timedelta
+    from app.core.config import get_settings
+    settings = get_settings()
+
+    engine = create_async_engine(settings.DATABASE_URL, pool_pre_ping=True)
+    sf = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    recovered_count = 0
+    now = datetime.now(timezone.utc)
+    lease_threshold = now - timedelta(seconds=settings.JOB_LEASE_TIMEOUT_SECONDS)
+
+    try:
+        async with sf() as db:
+            abandoned = (await db.scalars(
+                select(BackgroundJob).where(
+                    and_(
+                        BackgroundJob.status == "RUNNING",
+                        or_(
+                            BackgroundJob.last_heartbeat_at.is_(None),
+                            BackgroundJob.last_heartbeat_at < lease_threshold,
+                        ),
+                    )
+                )
+            )).all()
+
+            for job in abandoned:
+                if job.retry_count < job.max_retries:
+                    job.status = "RETRYING"
+                    job.current_stage = "abandoned_lease_recovered"
+                    job.updated_at = now
+                    await db.commit()
+                    try:
+                        task_id = dispatch_generation_task(job.id)
+                        job.celery_task_id = task_id
+                        job.updated_at = datetime.now(timezone.utc)
+                        await db.commit()
+                        recovered_count += 1
+                        logger.info(f"Recovered and redispatched abandoned job {job.id}")
+                    except Exception as e:
+                        logger.warning(f"Failed to redispatch recovered job {job.id}: {e}")
+                else:
+                    job.status = "FAILED"
+                    job.error_code = "LEASE_EXPIRED"
+                    job.error_message = "Worker process crashed and lease expired with retries exhausted."
+                    job.finished_at = now
+                    job.updated_at = now
+                    await db.commit()
+    except Exception as exc:
+        logger.warning(f"Abandoned job recovery skipped (DB unavailable): {exc}")
+    finally:
+        await engine.dispose()
+    return recovered_count
 
 
 def build_job_response(job: BackgroundJob) -> dict[str, Any]:

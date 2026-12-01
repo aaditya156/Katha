@@ -12,7 +12,7 @@ Key Guarantees:
 """
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import logging
 import uuid
 from typing import Any, AsyncGenerator
@@ -126,10 +126,14 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
         # Initialize EventHub inside worker process so all LangGraph nodes stream via Redis
         await event_hub.initialize()
 
-        # 1. ATOMIC CLAIM: Validate expected attempt against persisted retry_count
-        # Prevents stale or duplicate deliveries from earlier attempts from claiming newer RETRYING jobs
+        # 1. ATOMIC CLAIM: Validate expected attempt against persisted retry_count or claim expired lease
+        # Prevents stale or duplicate deliveries, and recovers abandoned crashed RUNNING jobs
         now = datetime.now(timezone.utc)
         current_attempt = task.request.retries
+        worker_token = str(uuid.uuid4())
+        lease_timeout = timedelta(seconds=settings.JOB_LEASE_TIMEOUT_SECONDS)
+        lease_threshold = now - lease_timeout
+
         claim_stmt = (
             update(BackgroundJob)
             .where(
@@ -138,13 +142,22 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
                     or_(
                         and_(BackgroundJob.status == "QUEUED", BackgroundJob.retry_count == 0),
                         and_(BackgroundJob.status == "RETRYING", BackgroundJob.retry_count == current_attempt),
+                        and_(
+                            BackgroundJob.status == "RUNNING",
+                            or_(
+                                BackgroundJob.last_heartbeat_at.is_(None),
+                                BackgroundJob.last_heartbeat_at < lease_threshold,
+                            ),
+                        ),
                     ),
                 )
             )
             .values(
                 status="RUNNING",
                 celery_task_id=task.request.id or str(uuid.uuid4()),
+                worker_token=worker_token,
                 started_at=now,
+                last_heartbeat_at=now,
                 current_stage="initializing",
                 progress=5,
                 dispatch_pending=0,
@@ -157,6 +170,7 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
                 BackgroundJob.metadata_json,
                 BackgroundJob.retry_count,
                 BackgroundJob.max_retries,
+                BackgroundJob.worker_token,
             )
         )
 
@@ -172,13 +186,13 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
             if existing:
                 logger.info(
                     f"Job {job_id} not claimable (status={existing.status}, retry_count={existing.retry_count}, task_retries={current_attempt}). "
-                    "Skipping duplicate, stale or terminal task execution."
+                    "Skipping duplicate, stale or active task execution."
                 )
                 return {"status": existing.status, "job_id": job_id, "skipped": True}
             logger.error(f"BackgroundJob {job_id} not found.")
             return {"status": "NOT_FOUND", "job_id": job_id}
 
-        _, episode_id, user_id, meta_json, retry_count, max_retries = claimed
+        _, episode_id, user_id, meta_json, retry_count, max_retries, active_token = claimed
         meta = meta_json or {}
 
         try:
@@ -256,17 +270,29 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
                 for node_name in update_chunk.keys():
                     if node_name in NODE_PROGRESS_MAP:
                         stage, prog = NODE_PROGRESS_MAP[node_name]
+                        now_hb = datetime.now(timezone.utc)
                         async with session_factory() as db:
-                            await db.execute(
+                            hb_res = await db.execute(
                                 update(BackgroundJob)
-                                .where(BackgroundJob.id == job_id)
+                                .where(
+                                    and_(
+                                        BackgroundJob.id == job_id,
+                                        BackgroundJob.worker_token == active_token,
+                                    )
+                                )
                                 .values(
                                     current_stage=stage,
                                     progress=prog,
-                                    updated_at=datetime.now(timezone.utc),
+                                    last_heartbeat_at=now_hb,
+                                    updated_at=now_hb,
                                 )
                             )
                             await db.commit()
+                            if hb_res.rowcount == 0:
+                                logger.warning(
+                                    f"Fencing violation: Worker token {active_token} lost lease for job {job_id}. Aborting."
+                                )
+                                return {"status": "ABORTED_STALE_WORKER", "job_id": job_id}
 
             # Retrieve final state from durable checkpoint
             final_snapshot = await graph.aget_state(config)
@@ -276,20 +302,16 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
         is_completed = final_state.get("status") == "COMPLETED"
 
         async with session_factory() as db:
-            ep = await db.scalar(select(Episode).where(Episode.id == episode_id))
-            if ep:
-                if final_state.get("outline"):
-                    ep.outline = final_state["outline"].model_dump()
-                if final_state.get("cast_script"):
-                    ep.script = final_state["cast_script"].model_dump()
-                ep.status = "READY" if is_completed else "FAILED"
-                await db.commit()
-
             final_job_status = "SUCCEEDED" if is_completed else "FAILED"
             now_finish = datetime.now(timezone.utc)
-            await db.execute(
+            final_res = await db.execute(
                 update(BackgroundJob)
-                .where(BackgroundJob.id == job_id)
+                .where(
+                    and_(
+                        BackgroundJob.id == job_id,
+                        BackgroundJob.worker_token == active_token,
+                    )
+                )
                 .values(
                     status=final_job_status,
                     progress=100 if is_completed else 95,
@@ -298,14 +320,30 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
                     updated_at=now_finish,
                 )
             )
+            if final_res.rowcount == 0:
+                logger.warning(
+                    f"Fencing violation: Worker token {active_token} lost lease before final commit for job {job_id}. Aborting."
+                )
+                return {"status": "ABORTED_STALE_WORKER", "job_id": job_id}
+
+            ep = await db.scalar(select(Episode).where(Episode.id == episode_id))
+            if ep:
+                if final_state.get("outline"):
+                    ep.outline = final_state["outline"].model_dump()
+                if final_state.get("cast_script"):
+                    ep.script = final_state["cast_script"].model_dump()
+                ep.status = "READY" if is_completed else "FAILED"
             await db.commit()
 
         if is_completed:
-            await event_hub.publish(
-                episode_id,
-                "pipeline_completed",
-                {"job_id": job_id, "status": "COMPLETED"},
-            )
+            try:
+                await event_hub.publish(
+                    episode_id,
+                    "pipeline_completed",
+                    {"job_id": job_id, "status": "COMPLETED"},
+                )
+            except Exception as pub_exc:
+                logger.warning(f"Could not publish pipeline_completed event (non-fatal): {pub_exc}")
             return {"status": "SUCCEEDED", "job_id": job_id, "episode_id": episode_id}
         else:
             raise RuntimeError(f"Pipeline finished with uncompleted status: {final_state.get('status')}")
@@ -322,10 +360,22 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
             error_message=safe_msg,
             exc=exc,
             max_retries=max_retries,
+            worker_token=active_token if 'active_token' in locals() else None,
         )
         raise
 
     except Exception as exc:
+        # Check if job was already committed as SUCCEEDED before treating as failure
+        if session_factory is not None:
+            try:
+                async with session_factory() as db:
+                    chk = await db.scalar(select(BackgroundJob).where(BackgroundJob.id == job_id))
+                    if chk and chk.status == "SUCCEEDED":
+                        logger.info(f"Job {job_id} already committed as SUCCEEDED. Suppressing post-completion error: {exc}")
+                        return {"status": "SUCCEEDED", "job_id": job_id, "episode_id": episode_id}
+            except Exception:
+                pass
+
         safe_msg = sanitize_error_message(exc)
         logger.error(f"Generation job {job_id} encountered error: {safe_msg}", exc_info=True)
         await _handle_job_failure(
@@ -337,6 +387,7 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
             error_message=safe_msg,
             exc=exc,
             max_retries=max_retries,
+            worker_token=active_token if 'active_token' in locals() else None,
         )
 
     finally:
@@ -354,9 +405,11 @@ async def _handle_job_failure(
     error_message: str,
     exc: Exception,
     max_retries: int,
+    worker_token: str | None = None,
 ) -> None:
     """Correct Celery retry lifecycle: RETRYING on intermediate, FAILED on exhausted.
     Decoupled from Redis event delivery so telemetry issues never suppress retries.
+    Protected from overwriting SUCCEEDED jobs or jobs reclaimed by newer workers.
     """
     current_retry = task.request.retries
     now = datetime.now(timezone.utc)
@@ -369,13 +422,26 @@ async def _handle_job_failure(
         sf = async_sessionmaker(temp_engine, class_=AsyncSession, expire_on_commit=False)
 
     try:
+        # Fencing condition: Never overwrite a SUCCEEDED job, and if worker_token provided, ensure it matches
+        token_clause = (
+            or_(BackgroundJob.worker_token == worker_token, BackgroundJob.worker_token.is_(None))
+            if worker_token is not None
+            else True
+        )
+
         if current_retry < max_retries:
             # 1. RETRYABLE: Update job to RETRYING and persist attempt count + sanitized error first
             next_attempt = current_retry + 1
             async with sf() as db:
                 await db.execute(
                     update(BackgroundJob)
-                    .where(BackgroundJob.id == job_id)
+                    .where(
+                        and_(
+                            BackgroundJob.id == job_id,
+                            BackgroundJob.status != "SUCCEEDED",
+                            token_clause,
+                        )
+                    )
                     .values(
                         status="RETRYING",
                         retry_count=next_attempt,
@@ -403,9 +469,15 @@ async def _handle_job_failure(
         else:
             # 3. EXHAUSTED: Final terminal FAILED status
             async with sf() as db:
-                await db.execute(
+                fail_res = await db.execute(
                     update(BackgroundJob)
-                    .where(BackgroundJob.id == job_id)
+                    .where(
+                        and_(
+                            BackgroundJob.id == job_id,
+                            BackgroundJob.status != "SUCCEEDED",
+                            token_clause,
+                        )
+                    )
                     .values(
                         status="FAILED",
                         retry_count=current_retry,
@@ -415,7 +487,8 @@ async def _handle_job_failure(
                         updated_at=now,
                     )
                 )
-                if episode_id != "unknown":
+                rowcount = getattr(fail_res, "rowcount", None)
+                if (rowcount is None or (isinstance(rowcount, int) and rowcount > 0)) and episode_id != "unknown":
                     ep = await db.scalar(select(Episode).where(Episode.id == episode_id))
                     if ep:
                         ep.status = "FAILED"

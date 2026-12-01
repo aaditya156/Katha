@@ -2,6 +2,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.pool import StaticPool
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -12,6 +13,7 @@ from app.core.security import create_access_token, hash_password
 from app.main import app
 from app.models.base import Base
 from app.models.user import User
+from app.models.job import BackgroundJob
 from app.providers.base import BaseLLMProvider
 from app.providers.mock import MockLLMProvider
 
@@ -20,6 +22,7 @@ TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 test_engine = create_async_engine(
     TEST_DATABASE_URL,
     connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
 )
 
 TestAsyncSessionLocal = async_sessionmaker(

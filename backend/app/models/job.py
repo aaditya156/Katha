@@ -48,6 +48,10 @@ class BackgroundJob(Base, UUIDMixin, TimestampMixin):
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Worker fencing token: unique lease token per claiming execution attempt
+    worker_token: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
 
     # Safe error info (no stack traces or secrets)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
