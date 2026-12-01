@@ -1,12 +1,13 @@
 """Generation API — HTTP 202 with job_id; Celery worker handles execution."""
 from typing import Annotated, Any
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_active_user, security_scheme
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.events import event_hub
 from app.core.exceptions import (
@@ -37,7 +38,7 @@ async def trigger_episode_generation(
     episode_id: str,
     current_user: Annotated[User, Depends(get_current_active_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
-    provider: str = Query(default="mock"),
+    provider: str | None = Query(default=None),
     model_name: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """
@@ -56,7 +57,15 @@ async def trigger_episode_generation(
     if not series or (series.user_id != current_user.id and not current_user.is_superuser):
         raise AuthorizationFailedException("You do not have permission to generate this episode.")
 
-    metadata = {"provider": provider, "model_name": model_name}
+    settings = get_settings()
+    resolved_provider = (provider or settings.LLM_DEFAULT_PROVIDER).lower()
+    if settings.ENVIRONMENT == "production" and resolved_provider == "mock":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Mock LLM provider is not permitted in production.",
+        )
+
+    metadata = {"provider": resolved_provider, "model_name": model_name}
 
     # Get or create persistent job (outbox: dispatch_pending=1)
     job, is_new = await get_or_create_generation_job(

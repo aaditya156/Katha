@@ -281,14 +281,6 @@ async def _async_run_generation(task: "GenerationTask", job_id: str) -> dict[str
                     # Stream updates node by node to measure true progress
                     async for update_chunk in graph.astream(start_input, config=config, stream_mode="updates"):
                         for node_name in update_chunk.keys():
-                            node_span = telemetry_tracer.start_span(
-                                name=f"node.{node_name}",
-                                span_id=f"{job_id}:{node_name}",
-                                trace_id=job_id,
-                                as_type="agent",
-                                metadata={"episode_id": episode_id, "node": node_name},
-                            )
-                            node_span.finish(status="SUCCESS")
                             if node_name in NODE_PROGRESS_MAP:
                                 stage, prog = NODE_PROGRESS_MAP[node_name]
                                 now_hb = datetime.now(timezone.utc)

@@ -243,8 +243,13 @@ class LLMJudgeEvaluator:
         judge_ratings: dict[str, list[float]] = {dim: [] for dim in dimensions}
 
         for sample in dataset:
+            script_input = (
+                sample.reference_script
+                if sample.reference_script.strip()
+                else f"Title: {sample.title}\nLanguage: {sample.target_language}\nNotes: {sample.human_notes}"
+            )
             eval_res = await self.evaluate_script(
-                script=f"Title: {sample.title}\nLanguage: {sample.target_language}\nNotes: {sample.human_notes}",
+                script=script_input,
                 outline=f"Genre: {sample.genre}",
                 model_name=model_name,
             )

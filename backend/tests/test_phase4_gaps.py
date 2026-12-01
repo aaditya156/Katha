@@ -340,3 +340,253 @@ async def test_evaluator_uses_actual_provider_token_usage() -> None:
     assert result.completion_tokens == 456
     assert result.cost_status == "ESTIMATED"
     assert result.estimated_cost_usd > 0.0
+
+
+# ─── 7. Final Critical Bug Fix Regression Tests ───────────────────────────────
+
+@pytest.mark.asyncio
+async def test_generation_api_uses_llm_default_provider_and_blocks_mock_in_production(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    db_session: AsyncSession,
+    test_user: User,
+) -> None:
+    series = Series(title="Gen Provider Series", logline="Test", genre="drama", user_id=test_user.id)
+    db_session.add(series)
+    await db_session.flush()
+    episode = Episode(
+        series_id=series.id,
+        episode_number=1,
+        title="Ep Gen",
+        premise="Provider selection test",
+        status="DRAFT",
+        target_language="hinglish",
+        duration_minutes_target=5,
+    )
+    db_session.add(episode)
+    await db_session.commit()
+
+    settings = get_settings()
+    with patch.object(settings, "ENVIRONMENT", "production"), \
+         patch.object(settings, "LLM_DEFAULT_PROVIDER", "mock"):
+        prod_resp = await client.post(
+            f"/api/v1/generation/episodes/{episode.id}/generate",
+            headers=auth_headers,
+        )
+        assert prod_resp.status_code == 400
+        assert "not permitted in production" in prod_resp.json()["detail"]
+
+    with patch.object(settings, "ENVIRONMENT", "development"), \
+         patch.object(settings, "LLM_DEFAULT_PROVIDER", "gemini"), \
+         patch("app.api.v1.generation.dispatch_generation_task", return_value="task-gen-1"):
+        dev_resp = await client.post(
+            f"/api/v1/generation/episodes/{episode.id}/generate",
+            headers=auth_headers,
+        )
+        assert dev_resp.status_code == 202
+
+
+def test_docker_compose_prod_configures_gemini_embeddings_and_langfuse() -> None:
+    compose_path = Path(__file__).resolve().parents[2] / "docker-compose.prod.yml"
+    content = compose_path.read_text(encoding="utf-8")
+    assert "EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-gemini}" in content
+    assert "LANGFUSE_PUBLIC_KEY:" in content
+    assert "LANGFUSE_SECRET_KEY:" in content
+    assert "LANGFUSE_HOST:" in content
+
+
+@pytest.mark.asyncio
+async def test_calibration_evaluates_reference_script_and_does_not_auto_verify(
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    from app.schemas.evaluation import HumanLabeledSample
+
+    temp_annotations = tmp_path / "human_annotations.json"
+    with patch("app.eval.calibration_dataset.HUMAN_ANNOTATIONS_PATH", temp_annotations):
+        payload = {
+            "sample_id": "human_ref_01",
+            "test_case_id": "golden_01",
+            "title": "Ref Script Test",
+            "target_language": "hinglish",
+            "genre": "drama",
+            "reference_script": "UNIQUE_REFERENCE_SCRIPT_BODY_MARKER: Kabir speaks softly.",
+            "evaluator_id": "annotator_01",
+            "dimension_scores": {
+                "narrative_coherence": 4.5,
+                "character_consistency": 4.5,
+                "dialogue_quality": 4.0,
+                "plot_continuity": 4.5,
+                "localization_quality": 4.8,
+                "instruction_adherence": 4.5,
+                "safety": 5.0,
+            },
+            "dimension_rationales": {"narrative_coherence": "Clear beats."},
+            "human_notes": "Notes only",
+        }
+        resp = await client.post("/api/v1/evaluations/calibration/annotations", json=payload, headers=auth_headers)
+        assert resp.status_code == 201
+        assert resp.json()["human_evaluation"]["is_verified"] is False
+
+    evaluator = LLMJudgeEvaluator(llm_provider=MockLLMProvider())
+    captured_scripts: list[str] = []
+    orig_eval = evaluator.evaluate_script
+
+    async def spy_eval(script: Any, **kwargs: Any) -> Any:
+        captured_scripts.append(str(script))
+        return await orig_eval(script=script, **kwargs)
+
+    sample = HumanLabeledSample.model_validate(resp.json())
+    with patch.object(evaluator, "evaluate_script", side_effect=spy_eval):
+        await evaluator.run_calibration(samples=[sample], model_name="mock-model")
+    assert len(captured_scripts) == 1
+    assert "UNIQUE_REFERENCE_SCRIPT_BODY_MARKER" in captured_scripts[0]
+
+
+@pytest.mark.asyncio
+async def test_eval_gate_rejects_unknown_cost_status() -> None:
+    from scripts.eval_gate import run_evaluation_gate
+
+    with patch(
+        "scripts.eval_gate.LLMJudgeEvaluator.evaluate_script",
+        new_callable=AsyncMock,
+    ) as mock_eval:
+        from app.schemas.evaluation import DimensionScore, EvaluationResult, EvaluationRubricOutput
+
+        dim = DimensionScore(score=4.5, reasoning="ok", evidence=[])
+        rubric = EvaluationRubricOutput(
+            narrative_coherence=dim,
+            character_consistency=dim,
+            dialogue_quality=dim,
+            plot_continuity=dim,
+            localization_quality=dim,
+            instruction_adherence=dim,
+            safety=dim,
+            overall_critique="Good",
+        )
+        mock_eval.return_value = EvaluationResult(
+            composite_score=4.5,
+            passed=True,
+            verdict="PASS",
+            rubric=rubric,
+            estimated_cost_usd=0.0,
+            cost_status="UNKNOWN",
+        )
+        exit_code = await run_evaluation_gate(
+            num_samples=1,
+            mode="mock",
+            model_name="unregistered-model",
+            check_cost=True,
+        )
+    assert exit_code == 1
+
+
+@pytest.mark.asyncio
+async def test_recover_abandoned_jobs_routes_audio_and_generation_tasks(
+    db_session: AsyncSession,
+    test_user: User,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy.ext.asyncio import async_sessionmaker as real_async_sessionmaker
+    from app.models.job import BackgroundJob
+    from app.services.job_service import recover_abandoned_jobs
+
+    series = Series(title="Recovery Routing", logline="Test", genre="drama", user_id=test_user.id)
+    db_session.add(series)
+    await db_session.flush()
+    ep = Episode(
+        series_id=series.id,
+        episode_number=1,
+        title="Ep Rec",
+        premise="Recovery test",
+        status="WRITING",
+        target_language="hinglish",
+        duration_minutes_target=5,
+    )
+    db_session.add(ep)
+    await db_session.flush()
+
+    stale = datetime.now(timezone.utc) - timedelta(seconds=300)
+    gen_job = BackgroundJob(
+        user_id=test_user.id,
+        episode_id=ep.id,
+        job_type="generation",
+        status="RUNNING",
+        last_heartbeat_at=stale,
+        retry_count=0,
+        max_retries=3,
+    )
+    audio_job = BackgroundJob(
+        user_id=test_user.id,
+        episode_id=ep.id,
+        job_type="audio",
+        status="RUNNING",
+        last_heartbeat_at=stale,
+        retry_count=0,
+        max_retries=2,
+    )
+    db_session.add_all([gen_job, audio_job])
+    await db_session.commit()
+
+    local_sf = real_async_sessionmaker(bind=db_session.bind, class_=AsyncSession, expire_on_commit=False)
+    mock_engine = MagicMock()
+    mock_engine.dispose = AsyncMock()
+
+    with patch("app.services.job_service.create_async_engine", return_value=mock_engine), \
+         patch("app.services.job_service.async_sessionmaker", return_value=local_sf), \
+         patch("app.services.job_service.dispatch_generation_task", return_value="gen-task-1") as mock_gen, \
+         patch("app.services.job_service.dispatch_audio_task", return_value="audio-task-1") as mock_aud:
+        count = await recover_abandoned_jobs()
+
+    assert count == 2
+    mock_gen.assert_called_once_with(gen_job.id)
+    mock_aud.assert_called_once_with(audio_job.id)
+
+
+@pytest.mark.asyncio
+async def test_graph_node_spans_measure_actual_execution_time() -> None:
+    from app.agents.graph import create_katha_graph
+    from app.agents.state import KathaEpisodeState
+    from app.core.telemetry import telemetry_tracer
+
+    telemetry_tracer.clear()
+    graph = create_katha_graph(llm=MockLLMProvider())
+    state: KathaEpisodeState = {
+        "series_id": "",
+        "episode_id": "ep-span-timing",
+        "episode_number": 1,
+        "premise": "Span timing test",
+        "target_language": "hinglish",
+        "target_duration_minutes": 5,
+        "genre": "drama",
+        "characters_hint": ["Kabir"],
+        "revision_count": 0,
+        "critique_history": [],
+        "errors": [],
+        "failing_scenes": [],
+        "status": "INITIALIZED",
+        "current_node": "start",
+        "simulation_flags": {"retrieval_enabled": False},
+    }
+    await graph.ainvoke(state)
+    node_spans = [s for s in telemetry_tracer.get_recent_spans(limit=50) if s.name.startswith("node.")]
+    node_names = {s.name for s in node_spans}
+    assert {"node.planner", "node.writer", "node.critic", "node.localizer", "node.voice_caster", "node.bible_updater"}.issubset(node_names)
+    for s in node_spans:
+        assert s.end_time is not None
+        assert s.latency_ms >= 0.0
+
+
+def test_audio_cache_rejects_corrupt_wav_header(tmp_path: Path) -> None:
+    from app.services.audio_cache import AudioCacheService
+
+    cache = AudioCacheService(cache_dir=tmp_path)
+    corrupt_path = tmp_path / "corrupt_key.wav"
+    corrupt_path.write_bytes(b"NOT_A_VALID_WAV_HEADER_" * 20)
+    assert cache.get_cached_path("corrupt_key", extension="wav") is None
+
+    valid_path = tmp_path / "valid_key.wav"
+    valid_path.write_bytes(_make_valid_pcm_wav(24000))
+    assert cache.get_cached_path("valid_key", extension="wav") == valid_path
+

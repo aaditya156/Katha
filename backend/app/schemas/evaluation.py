@@ -98,7 +98,7 @@ class HumanEvaluationRecord(BaseModel):
     dimension_scores: dict[str, float] = Field(..., description="Scores for the 7 dimensions (1.0 to 5.0)")
     dimension_rationales: dict[str, str] = Field(..., description="Specific rationales and evidence cited by annotator")
     composite_score: float = Field(..., ge=1.0, le=5.0)
-    is_verified: bool = Field(default=True, description="Whether rating has passed inter-annotator review")
+    is_verified: bool = Field(default=False, description="Whether rating has passed independent inter-annotator review")
 
 
 class HumanLabeledSample(BaseModel):

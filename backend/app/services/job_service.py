@@ -222,7 +222,11 @@ async def recover_abandoned_jobs() -> int:
                     job.updated_at = now
                     await db.commit()
                     try:
-                        task_id = dispatch_generation_task(job.id)
+                        task_id = (
+                            dispatch_audio_task(job.id)
+                            if job.job_type == "audio"
+                            else dispatch_generation_task(job.id)
+                        )
                         job.celery_task_id = task_id
                         job.updated_at = datetime.now(timezone.utc)
                         await db.commit()

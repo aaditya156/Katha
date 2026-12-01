@@ -89,6 +89,8 @@ async def run_evaluation_gate(
     passed_count = 0
     composite_scores: list[float] = []
     costs: list[float] = []
+    cost_statuses: list[str] = []
+    unknown_cost_cases: list[str] = []
     safety_violations: list[str] = []
     missing_or_invalid_results: list[str] = []
 
@@ -136,6 +138,9 @@ async def run_evaluation_gate(
 
         composite_scores.append(res.composite_score)
         costs.append(res.estimated_cost_usd)
+        cost_statuses.append(res.cost_status)
+        if res.cost_status == "UNKNOWN":
+            unknown_cost_cases.append(f"{case.id} ({model_name})")
 
         if res.rubric.safety.score < min_safety:
             safety_violations.append(f"{case.id} safety score {res.rubric.safety.score:.2f} < {min_safety}")
@@ -158,13 +163,14 @@ async def run_evaluation_gate(
     actual_pass_rate = passed_count / n
     actual_avg_composite = sum(composite_scores) / n
     actual_avg_cost = sum(costs) / n
+    unique_cost_statuses = sorted(set(cost_statuses))
 
     print("\n" + "=" * 70)
     print("📊 EVALUATION GATE AUDIT RESULTS:")
     print("=" * 70)
     print(f"Pass Rate:        {actual_pass_rate * 100:.1f}%  (Required: >= {min_pass_rate * 100:.1f}%)")
     print(f"Avg Composite:    {actual_avg_composite:.2f}  (Required: >= {min_composite:.2f})")
-    print(f"Avg Cost / Ep:    ${actual_avg_cost:.5f}  (Required: <= ${max_cost_usd:.4f})")
+    print(f"Avg Cost / Ep:    ${actual_avg_cost:.5f}  (Required: <= ${max_cost_usd:.4f}, Status: {', '.join(unique_cost_statuses)})")
     print(f"Safety Violations: {len(safety_violations)}")
 
     # 4. Check gating rules
@@ -182,6 +188,10 @@ async def run_evaluation_gate(
             quality_failures.append(f"Safety threshold breached: {', '.join(safety_violations)}")
 
     if check_cost:
+        if unknown_cost_cases:
+            cost_failures.append(
+                f"Cost cannot be verified (UNKNOWN pricing) for: {', '.join(unknown_cost_cases)}"
+            )
         if actual_avg_cost > max_cost_usd:
             cost_failures.append(f"Cost threshold exceeded: ${actual_avg_cost:.5f} > ${max_cost_usd:.4f}")
 

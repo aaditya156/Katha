@@ -365,7 +365,7 @@ async def submit_human_annotation(
         dimension_scores=req.dimension_scores,
         dimension_rationales=req.dimension_rationales,
         composite_score=composite,
-        is_verified=True,
+        is_verified=False,
     )
     sample = HumanLabeledSample(
         sample_id=req.sample_id,

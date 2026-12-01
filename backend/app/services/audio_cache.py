@@ -85,11 +85,20 @@ class AudioCacheService:
         return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
     def get_cached_path(self, cache_key: str, extension: str = "wav") -> Path | None:
-        """Return path if valid cached audio exists (> 100 bytes), otherwise None."""
+        """Return path if valid cached audio exists (> 100 bytes and valid WAV header), otherwise None."""
         path = self.cache_dir / f"{cache_key}.{extension}"
-        if path.exists() and path.stat().st_size > 100:
-            return path
-        return None
+        if not path.exists() or path.stat().st_size <= 100:
+            return None
+        if extension.lower() == "wav":
+            try:
+                with wave.open(str(path), "rb") as w:
+                    if w.getnchannels() < 1 or w.getsampwidth() < 1 or w.getframerate() <= 0 or w.getnframes() <= 0:
+                        logger.warning(f"Invalid WAV parameters in cached file '{path}'; ignoring cache.")
+                        return None
+            except (wave.Error, EOFError) as exc:
+                logger.warning(f"Corrupt WAV header in cached file '{path}' ({exc}); ignoring cache.")
+                return None
+        return path
 
     def save_audio(self, cache_key: str, audio_bytes: bytes, extension: str = "wav") -> Path:
         """Validate and persist audio bytes to disk."""
